@@ -62,7 +62,7 @@ async function denoStreamReadFile(
   filePath: string,
   chunkSizeBytes: number,
   preallocatedBuf?: Uint8Array,
-): Promise<number> {
+): Promise<{ bytesRead: number; checksum: number }> {
   const buf =
     preallocatedBuf && preallocatedBuf.byteLength === chunkSizeBytes
       ? preallocatedBuf
@@ -73,15 +73,24 @@ async function denoStreamReadFile(
 
   try {
     while (true) {
-      const n = await file.read(buf);
-      if (n === null || n === 0) break;
-      bytesRead += n;
-      checksum = (Math.imul(checksum, 31) + buf[0] + buf[n - 1] + n) | 0;
+      let chunkRead = 0;
+      while (chunkRead < chunkSizeBytes) {
+        const n = await file.read(
+          chunkRead === 0 ? buf : buf.subarray(chunkRead),
+        );
+        if (n === null || n === 0) break;
+        chunkRead += n;
+      }
+      if (chunkRead === 0) break;
+      bytesRead += chunkRead;
+      checksum =
+        (Math.imul(checksum, 31) + buf[0] + buf[chunkRead - 1] + chunkRead) | 0;
       buf[0] = 0;
-      buf[n - 1] = 0;
+      buf[chunkRead - 1] = 0;
     }
+    if (checksum === 0) checksum = 1;
     consumeBlackhole(checksum);
-    return bytesRead;
+    return { bytesRead, checksum };
   } finally {
     file.close();
   }

@@ -12,7 +12,7 @@ Tento modul implementuje kompletní **Kategorii 2: Souborové I/O operace** pro 
    - Testuje hrubou propustnost I/O a chování paměti při sekvenčním zpracování po 64KB blocích.
    - **Node.js:** Nativní blokový zápis (`fs.promises.open` + `fileHandle.write`) a sekvenční čtení po 64KB blocích přes file descriptor (`fs.promises.open` + `fileHandle.read`).
    - **Deno:** Nativní blokový zápis (`Deno.open` + `file.write`) a sekvenční čtení po 64KB blocích (`Deno.open` + `file.read`).
-   - **Bun:** Nativní proudový zápis (`Bun.file(path).writer({ highWaterMark })` – `FileSink`) a sekvenční čtení po 64KB blocích přes file descriptor (`fs.promises.open` + `fileHandle.read`).
+   - **Bun:** Nativní blokový zápis (`fs.promises.open` + `fileHandle.write`) a sekvenční čtení po 64KB blocích přes file descriptor (`fs.promises.open` + `fileHandle.read`).
 2. **Varianta B: Systémová režie – Malé soubory (1 000× 4 KB)**
    - Testuje režii systémových volání OS, metadata souborového systému a zatížení interního I/O thread poolu (`libuv` v Node.js, Tokio/Rust v Deno, Zig I/O v Bun).
    - **Node.js:** Paralelní `Promise.all` s `writeFile` a `readFile` z `node:fs/promises`.

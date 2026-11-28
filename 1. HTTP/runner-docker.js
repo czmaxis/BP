@@ -185,6 +185,8 @@ async function main() {
         `--cpus=${cpus}`,
         `--memory=${memory}`,
         `--memory-swap=${memorySwap}`,
+        "--ulimit",
+        "nofile=65536:65536",
         "-p",
         `127.0.0.1:${hostPort}:3000`,
         target.image,

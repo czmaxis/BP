@@ -66,7 +66,20 @@ async function main() {
       [path.join(catDir, "runner-docker.js"), ...passthroughArgs],
       catDir,
     );
+
+    if (i < selected.length - 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+    }
   }
+
+  console.log(`\n${"═".repeat(80)}`);
+  console.log("  AGREGACE VŠECH KATEGORIÍ A VYTVOŘENÍ MASTER COMPARISON JSON");
+  console.log(`${"═".repeat(80)}`);
+  const compareArgs = [path.join(__dirname, "compare.js")];
+  if (categoryFilter) {
+    compareArgs.push(`--category=${categoryFilter}`);
+  }
+  await runSubprocess(process.execPath, compareArgs, __dirname);
 }
 
 main().catch((err) => {

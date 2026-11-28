@@ -18,9 +18,10 @@ Tento přehled obsahuje všechny dostupné příkazy pro spuštění benchmarkov
 # Vlastní počet měřených spuštění:
 npm start -- --warmup=3 --iterations=50
 
-# Měření pouze jedné vybrané varianty (minimal | realistic):
+# Měření pouze jedné vybrané varianty (minimal | realistic | realistic-ts):
 npm run bench:startup:minimal
 npm run bench:startup:realistic
+npm run bench:startup:realistic-ts
 ```
 
 ---

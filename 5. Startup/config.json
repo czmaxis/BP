@@ -17,6 +17,9 @@
     },
     "realistic": {
       "enabled": true
+    },
+    "realisticTs": {
+      "enabled": true
     }
   }
 }

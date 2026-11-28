@@ -254,7 +254,7 @@ export async function executeExternalLoadRun({
     };
   }
 
-  if (loadTool.type === "wrk") {
+  if (loadTool.type === "wrk" && method === "GET" && !body) {
     const args = [
       "-t4",
       `-c${connections}`,
@@ -387,15 +387,26 @@ export function buildHttpScenarioSummary(
     { key: "rssBeforeMB", lowerIsBetter: true, useHarmonicMean: false },
     { key: "rssAfterMB", lowerIsBetter: true, useHarmonicMean: false },
     { key: "rssPeakMB", lowerIsBetter: true, useHarmonicMean: false },
-    { key: "rssDeltaMB", lowerIsBetter: true, useHarmonicMean: false },
+    {
+      key: "rssDeltaMB",
+      lowerIsBetter: true,
+      useHarmonicMean: false,
+      isDifferential: true,
+    },
   ];
 
   const metricsSummary = {};
-  for (const { key, lowerIsBetter, useHarmonicMean } of metricDefs) {
+  for (const {
+    key,
+    lowerIsBetter,
+    useHarmonicMean,
+    isDifferential = false,
+  } of metricDefs) {
     const values = rawIterations.map((item) => Number(item[key]));
     metricsSummary[key] = calculateStats(values, 3, {
       lowerIsBetter,
       useHarmonicMean,
+      isDifferential,
     });
   }
 

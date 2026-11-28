@@ -27,7 +27,7 @@
     "clean:temp": "node -e \"import('node:fs/promises').then(fs => fs.rm('./temp', { recursive: true, force: true }))\""
   },
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=22.6.0"
   },
   "author": "",
   "license": "MIT"

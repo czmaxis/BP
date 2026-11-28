@@ -8,11 +8,13 @@ Tento modul implementuje kompletní **Kategorii 5: Doba spuštění (Startup tim
 
 ## Přehled modulů Kategorie 5 (05-startup)
 
-1. **Varianta A: Minimální studený start (`minimal`)**
-   - Skripty [`node-minimal.mjs`](file:///f:/unicorn/zdrojaky/BP/5.%20Startup/scenarios/05-startup/node-minimal.mjs), [`deno-minimal.ts`](file:///f:/unicorn/zdrojaky/BP/5.%20Startup/scenarios/05-startup/deno-minimal.ts) a [`bun-minimal.ts`](file:///f:/unicorn/zdrojaky/BP/5.%20Startup/scenarios/05-startup/bun-minimal.ts) pouze vypíší `"ready"` na standardní výstup a okamžitě se ukončí s kódem `0`.
-   - Měří čistou inicializační režii virtuálního stroje (V8 vs. JavaScriptCore) a runtime bez aplikační logiky.
-2. **Varianta B: Reálný modulární start s TypeScriptem (`realistic`)**
-   - Skripty [`node-realistic.ts`](file:///f:/unicorn/zdrojaky/BP/5.%20Startup/scenarios/05-startup/node-realistic.ts) (`--experimental-strip-types`), [`deno-realistic.ts`](file:///f:/unicorn/zdrojaky/BP/5.%20Startup/scenarios/05-startup/deno-realistic.ts) a [`bun-realistic.ts`](file:///f:/unicorn/zdrojaky/BP/5.%20Startup/scenarios/05-startup/bun-realistic.ts) importují řetězec sdílených TypeScript modulů ([`core/startup-validator.ts`](file:///f:/unicorn/zdrojaky/BP/5.%20Startup/core/startup-validator.ts) -> [`core/startup-schema.ts`](file:///f:/unicorn/zdrojaky/BP/5.%20Startup/core/startup-schema.ts)), zparsují a zvalidují konfigurační manifest Serverless/Edge brány pomocí regulárních výrazů a vypíší kontrolní součet na `stdout`.
+1. **Varianta A: Minimální studený start (`minimal` – čisté ESM `.mjs`)**
+   - Skripty [`node-minimal.mjs`](file:///f:/unicorn/zdrojaky/BP/5.%20Startup/scenarios/05-startup/node-minimal.mjs), [`deno-minimal.mjs`](file:///f:/unicorn/zdrojaky/BP/5.%20Startup/scenarios/05-startup/deno-minimal.mjs) a [`bun-minimal.mjs`](file:///f:/unicorn/zdrojaky/BP/5.%20Startup/scenarios/05-startup/bun-minimal.mjs) pouze vypíší `"ready"` na standardní výstup a okamžitě se ukončí s kódem `0`.
+   - Měří čistou inicializační režii virtuálního stroje (V8 vs. JavaScriptCore) a runtime nad identickým formátem čistého ESM JavaScriptu bez aplikační logiky.
+2. **Varianta B: Reálný modulární start s čistým ESM JavaScriptem (`realistic` – `.mjs`)**
+   - Skripty [`node-realistic.mjs`](file:///f:/unicorn/zdrojaky/BP/5.%20Startup/scenarios/05-startup/node-realistic.mjs), [`deno-realistic.mjs`](file:///f:/unicorn/zdrojaky/BP/5.%20Startup/scenarios/05-startup/deno-realistic.mjs) a [`bun-realistic.mjs`](file:///f:/unicorn/zdrojaky/BP/5.%20Startup/scenarios/05-startup/bun-realistic.mjs) importují řetězec sdílených čistých ESM modulů ([`core/startup-validator.mjs`](file:///f:/unicorn/zdrojaky/BP/5.%20Startup/core/startup-validator.mjs) -> [`core/startup-schema.mjs`](file:///f:/unicorn/zdrojaky/BP/5.%20Startup/core/startup-schema.mjs)), zparsují a zvalidují konfigurační manifest Serverless/Edge brány pomocí regulárních výrazů a vypíší kontrolní součet na `stdout`.
+3. **Varianta C: Reálný modulární start s nativním TypeScriptem (`realistic-ts` – `.ts`)**
+   - Skripty [`node-realistic.ts`](file:///f:/unicorn/zdrojaky/BP/5.%20Startup/scenarios/05-startup/node-realistic.ts) (`--experimental-strip-types`), [`deno-realistic.ts`](file:///f:/unicorn/zdrojaky/BP/5.%20Startup/scenarios/05-startup/deno-realistic.ts) a [`bun-realistic.ts`](file:///f:/unicorn/zdrojaky/BP/5.%20Startup/scenarios/05-startup/bun-realistic.ts) importují ekvivalentní TypeScript moduly ([`core/startup-validator.ts`](file:///f:/unicorn/zdrojaky/BP/5.%20Startup/core/startup-validator.ts) -> [`core/startup-schema.ts`](file:///f:/unicorn/zdrojaky/BP/5.%20Startup/core/startup-schema.ts)) a izolují tak čistý dopad TypeScript parseru/stripperu oproti Variantě B.
 
 ---
 

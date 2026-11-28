@@ -1,3 +1,3 @@
-import { runRealisticStartupTask } from "../../core/startup-validator.ts";
+import { runRealisticStartupTask } from "../../core/startup-validator.mjs";
 
 console.log(runRealisticStartupTask());

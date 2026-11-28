@@ -34,17 +34,7 @@ const DOCKER_TARGETS = [
     label: "Deno",
     image: "benchmark-startup-deno",
     dockerfile: "docker/Dockerfile.deno",
-    baseCmd: [
-      "deno",
-      "run",
-      "--allow-read",
-      "--allow-write",
-      "--allow-run",
-      "--allow-sys",
-      "--allow-env",
-      "runner.js",
-      "--runtime=deno",
-    ],
+    baseCmd: ["node", "runner.js", "--runtime=deno"],
     expectedRaw: "startup_raw_deno.json",
     expectedSummary: "startup_summary_deno.json",
   },
@@ -53,7 +43,7 @@ const DOCKER_TARGETS = [
     label: "Bun",
     image: "benchmark-startup-bun",
     dockerfile: "docker/Dockerfile.bun",
-    baseCmd: ["bun", "run", "runner.js", "--runtime=bun"],
+    baseCmd: ["node", "runner.js", "--runtime=bun"],
     expectedRaw: "startup_raw_bun.json",
     expectedSummary: "startup_summary_bun.json",
   },
@@ -193,6 +183,10 @@ async function main() {
     logSection(`2. SPUŠTĚNÍ KONTEJNERU: ${target.label} (${target.image})`);
 
     const containerName = `benchmark-startup-${target.key}`;
+    const userFlags =
+      typeof process.getuid === "function" && typeof process.getgid === "function"
+        ? ["--user", `${process.getuid()}:${process.getgid()}`, "-e", "HOME=/tmp"]
+        : [];
     const runArgs = [
       "run",
       "--rm",
@@ -201,6 +195,9 @@ async function main() {
       `--cpus=${options.cpus}`,
       `--memory=${options.memory}`,
       `--memory-swap=${options.memorySwap}`,
+      ...userFlags,
+      "-e",
+      "DENO_DIR=/app/.deno_cache",
       "-v",
       `${resultsDir}:/app/results`,
       target.image,

@@ -18,7 +18,9 @@ import { measureProcessStartupSync, runExternalCommand } from "./process.js";
 import { getEnvironmentMetadata } from "./runtime.js";
 import {
   buildStartupScenarioSummary,
+  bytesToMB,
   computeStartupIterationMetrics,
+  round,
 } from "./stats.js";
 
 export const EXPECTED_MINIMAL_OUTPUT = "ready";
@@ -87,24 +89,37 @@ export function logStartupScenarioSummary(scenarioTitle, summary) {
 
 /**
  * Získá sanitizovaná metadata cílového běhového prostředí (Node.js, Deno, Bun)
- * jednorázovým dotazem před zahájením měření.
+ * včetně jednorázového změření základní paměťové stopy čerstvého procesu (baselineRssMB)
+ * mimo měřenou smyčku N = 100 startů.
  */
 export async function probeTargetRuntimeMetadata(runtimeKey, binaryPath, projectRoot) {
   const baseEnv = getEnvironmentMetadata();
-  if (runtimeKey === "node") {
-    return {
-      ...baseEnv,
-      runtime: "node",
-    };
-  }
 
   try {
+    if (runtimeKey === "node") {
+      const { stdout } = await runExternalCommand(
+        binaryPath,
+        [
+          "-e",
+          "console.log(JSON.stringify({ rssBytes: process.memoryUsage().rss }))",
+        ],
+        { silent: true, cwd: projectRoot },
+      );
+      const v = JSON.parse(stdout.trim());
+      return {
+        ...baseEnv,
+        runtime: "node",
+        baselineRssMB:
+          typeof v.rssBytes === "number" ? round(bytesToMB(v.rssBytes), 3) : null,
+      };
+    }
+
     if (runtimeKey === "deno") {
       const { stdout } = await runExternalCommand(
         binaryPath,
         [
           "eval",
-          "console.log(JSON.stringify({ deno: Deno.version.deno, v8: Deno.version.v8, ts: Deno.version.typescript }))",
+          "console.log(JSON.stringify({ deno: Deno.version.deno, v8: Deno.version.v8, ts: Deno.version.typescript, rssBytes: Deno.memoryUsage().rss }))",
         ],
         { silent: true, cwd: projectRoot },
       );
@@ -113,6 +128,8 @@ export async function probeTargetRuntimeMetadata(runtimeKey, binaryPath, project
         ...baseEnv,
         runtime: "deno",
         version: `v${v.deno} (V8 ${v.v8}, TS ${v.ts})`,
+        baselineRssMB:
+          typeof v.rssBytes === "number" ? round(bytesToMB(v.rssBytes), 3) : null,
       };
     }
 
@@ -121,7 +138,7 @@ export async function probeTargetRuntimeMetadata(runtimeKey, binaryPath, project
         binaryPath,
         [
           "-e",
-          "console.log(JSON.stringify({ version: Bun.version, rev: Bun.revision ? Bun.revision.slice(0, 8) : '' }))",
+          "console.log(JSON.stringify({ version: Bun.version, rev: Bun.revision ? Bun.revision.slice(0, 8) : '', rssBytes: process.memoryUsage().rss }))",
         ],
         { silent: true, cwd: projectRoot },
       );
@@ -130,6 +147,8 @@ export async function probeTargetRuntimeMetadata(runtimeKey, binaryPath, project
         ...baseEnv,
         runtime: "bun",
         version: `v${v.version}${v.rev ? ` (${v.rev})` : ""}`,
+        baselineRssMB:
+          typeof v.rssBytes === "number" ? round(bytesToMB(v.rssBytes), 3) : null,
       };
     }
   } catch {
@@ -139,113 +158,169 @@ export async function probeTargetRuntimeMetadata(runtimeKey, binaryPath, project
   return {
     ...baseEnv,
     runtime: runtimeKey,
+    baselineRssMB: null,
   };
 }
 
 /**
- * Sestaví definice obou scénářů (Varianta A: minimal, Varianta B: realistic) pro daný runtime.
+ * Sestaví definice všech tří scénářů spuštění pro daný runtime:
+ *  - Varianta A (`minimal`): Čistý studený start `.mjs` modulu bez aplikační logiky.
+ *  - Varianta B (`realistic`): Více-modulový start s čistými ESM `.mjs` moduly (sjednoceno bez TS režie).
+ *  - Varianta C (`realisticTs`): Více-modulový start s nativním TypeScriptem `.ts` (měří dopad TS parseru/strip-types).
  */
 export function buildRuntimeStartupScenarios(runtimeKey, binaryPath, projectRoot) {
   const scenariosDir = path.join(projectRoot, "scenarios", "05-startup");
 
   if (runtimeKey === "node") {
     const minimalScript = path.join(scenariosDir, "node-minimal.mjs");
-    const realisticScript = path.join(scenariosDir, "node-realistic.ts");
+    const realisticMjsScript = path.join(scenariosDir, "node-realistic.mjs");
+    const realisticTsScript = path.join(scenariosDir, "node-realistic.ts");
     return {
       minimal: {
         id: "startup-minimal",
-        name: "Varianta A: Minimální studený start (minimal)",
+        name: "Varianta A: Minimální studený start (minimal – .mjs)",
         description:
-          "Čistý studený start procesu (node scenarios/05-startup/node-minimal.mjs) s výpisem 'ready' a okamžitým ukončením.",
+          "Čistý studený start procesu nad ESM JavaScriptem (node scenarios/05-startup/node-minimal.mjs) s výpisem 'ready' a okamžitým ukončením.",
         binary: binaryPath,
         args: [minimalScript],
         expectedOutput: EXPECTED_MINIMAL_OUTPUT,
         config: {
           variant: "minimal",
-          command: `node scenarios/05-startup/node-minimal.mjs`,
+          moduleFormat: "esm-mjs",
+          command: "node scenarios/05-startup/node-minimal.mjs",
         },
       },
       realistic: {
         id: "startup-realistic",
-        name: "Varianta B: Reálný modulární start s TypeScriptem (realistic)",
+        name: "Varianta B: Reálný modulární start s čistým ESM JavaScriptem (realistic – .mjs)",
+        description:
+          "Více-modulový start čistého ESM JavaScriptu (node scenarios/05-startup/node-realistic.mjs) s importem modulů z core/ a validací manifestu bez režie TypeScriptu.",
+        binary: binaryPath,
+        args: [realisticMjsScript],
+        expectedOutput: EXPECTED_REALISTIC_OUTPUT,
+        config: {
+          variant: "realistic",
+          moduleFormat: "esm-mjs",
+          command: "node scenarios/05-startup/node-realistic.mjs",
+        },
+      },
+      realisticTs: {
+        id: "startup-realistic-ts",
+        name: "Varianta C: Reálný modulární start s nativním TypeScriptem (realistic-ts – .ts)",
         description:
           "Start s nativním TypeScriptem (node --experimental-strip-types --no-warnings scenarios/05-startup/node-realistic.ts), importem modulů z core/ a validací manifestu.",
         binary: binaryPath,
         args: [
           "--experimental-strip-types",
           "--no-warnings",
-          realisticScript,
+          realisticTsScript,
         ],
         expectedOutput: EXPECTED_REALISTIC_OUTPUT,
         config: {
-          variant: "realistic",
-          command: `node --experimental-strip-types --no-warnings scenarios/05-startup/node-realistic.ts`,
+          variant: "realistic-ts",
+          moduleFormat: "typescript-ts",
+          command:
+            "node --experimental-strip-types --no-warnings scenarios/05-startup/node-realistic.ts",
         },
       },
     };
   }
 
   if (runtimeKey === "deno") {
-    const minimalScript = path.join(scenariosDir, "deno-minimal.ts");
-    const realisticScript = path.join(scenariosDir, "deno-realistic.ts");
+    const minimalScript = path.join(scenariosDir, "deno-minimal.mjs");
+    const realisticMjsScript = path.join(scenariosDir, "deno-realistic.mjs");
+    const realisticTsScript = path.join(scenariosDir, "deno-realistic.ts");
     return {
       minimal: {
         id: "startup-minimal",
-        name: "Varianta A: Minimální studený start (minimal)",
+        name: "Varianta A: Minimální studený start (minimal – .mjs)",
         description:
-          "Čistý studený start procesu (deno run scenarios/05-startup/deno-minimal.ts) s výpisem 'ready' a okamžitým ukončením.",
+          "Čistý studený start procesu nad ESM JavaScriptem (deno run scenarios/05-startup/deno-minimal.mjs) s výpisem 'ready' a okamžitým ukončením.",
         binary: binaryPath,
         args: ["run", minimalScript],
         expectedOutput: EXPECTED_MINIMAL_OUTPUT,
         config: {
           variant: "minimal",
-          command: `deno run scenarios/05-startup/deno-minimal.ts`,
+          moduleFormat: "esm-mjs",
+          command: "deno run scenarios/05-startup/deno-minimal.mjs",
         },
       },
       realistic: {
         id: "startup-realistic",
-        name: "Varianta B: Reálný modulární start s TypeScriptem (realistic)",
+        name: "Varianta B: Reálný modulární start s čistým ESM JavaScriptem (realistic – .mjs)",
         description:
-          "Start s nativním TypeScriptem (deno run scenarios/05-startup/deno-realistic.ts), importem modulů z core/ a validací manifestu.",
+          "Více-modulový start čistého ESM JavaScriptu (deno run scenarios/05-startup/deno-realistic.mjs) s importem modulů z core/ a validací manifestu bez režie TypeScriptu.",
         binary: binaryPath,
-        args: ["run", realisticScript],
+        args: ["run", realisticMjsScript],
         expectedOutput: EXPECTED_REALISTIC_OUTPUT,
         config: {
           variant: "realistic",
-          command: `deno run scenarios/05-startup/deno-realistic.ts`,
+          moduleFormat: "esm-mjs",
+          command: "deno run scenarios/05-startup/deno-realistic.mjs",
+        },
+      },
+      realisticTs: {
+        id: "startup-realistic-ts",
+        name: "Varianta C: Reálný modulární start s nativním TypeScriptem (realistic-ts – .ts)",
+        description:
+          "Start s nativním TypeScriptem (deno run scenarios/05-startup/deno-realistic.ts), importem modulů z core/ a validací manifestu.",
+        binary: binaryPath,
+        args: ["run", realisticTsScript],
+        expectedOutput: EXPECTED_REALISTIC_OUTPUT,
+        config: {
+          variant: "realistic-ts",
+          moduleFormat: "typescript-ts",
+          command: "deno run scenarios/05-startup/deno-realistic.ts",
         },
       },
     };
   }
 
   if (runtimeKey === "bun") {
-    const minimalScript = path.join(scenariosDir, "bun-minimal.ts");
-    const realisticScript = path.join(scenariosDir, "bun-realistic.ts");
+    const minimalScript = path.join(scenariosDir, "bun-minimal.mjs");
+    const realisticMjsScript = path.join(scenariosDir, "bun-realistic.mjs");
+    const realisticTsScript = path.join(scenariosDir, "bun-realistic.ts");
     return {
       minimal: {
         id: "startup-minimal",
-        name: "Varianta A: Minimální studený start (minimal)",
+        name: "Varianta A: Minimální studený start (minimal – .mjs)",
         description:
-          "Čistý studený start procesu (bun run scenarios/05-startup/bun-minimal.ts) s výpisem 'ready' a okamžitým ukončením.",
+          "Čistý studený start procesu nad ESM JavaScriptem (bun run scenarios/05-startup/bun-minimal.mjs) s výpisem 'ready' a okamžitým ukončením.",
         binary: binaryPath,
         args: ["run", minimalScript],
         expectedOutput: EXPECTED_MINIMAL_OUTPUT,
         config: {
           variant: "minimal",
-          command: `bun run scenarios/05-startup/bun-minimal.ts`,
+          moduleFormat: "esm-mjs",
+          command: "bun run scenarios/05-startup/bun-minimal.mjs",
         },
       },
       realistic: {
         id: "startup-realistic",
-        name: "Varianta B: Reálný modulární start s TypeScriptem (realistic)",
+        name: "Varianta B: Reálný modulární start s čistým ESM JavaScriptem (realistic – .mjs)",
         description:
-          "Start s nativním TypeScriptem (bun run scenarios/05-startup/bun-realistic.ts), importem modulů z core/ a validací manifestu.",
+          "Více-modulový start čistého ESM JavaScriptu (bun run scenarios/05-startup/bun-realistic.mjs) s importem modulů z core/ a validací manifestu bez režie TypeScriptu.",
         binary: binaryPath,
-        args: ["run", realisticScript],
+        args: ["run", realisticMjsScript],
         expectedOutput: EXPECTED_REALISTIC_OUTPUT,
         config: {
           variant: "realistic",
-          command: `bun run scenarios/05-startup/bun-realistic.ts`,
+          moduleFormat: "esm-mjs",
+          command: "bun run scenarios/05-startup/bun-realistic.mjs",
+        },
+      },
+      realisticTs: {
+        id: "startup-realistic-ts",
+        name: "Varianta C: Reálný modulární start s nativním TypeScriptem (realistic-ts – .ts)",
+        description:
+          "Start s nativním TypeScriptem (bun run scenarios/05-startup/bun-realistic.ts), importem modulů z core/ a validací manifestu.",
+        binary: binaryPath,
+        args: ["run", realisticTsScript],
+        expectedOutput: EXPECTED_REALISTIC_OUTPUT,
+        config: {
+          variant: "realistic-ts",
+          moduleFormat: "typescript-ts",
+          command: "bun run scenarios/05-startup/bun-realistic.ts",
         },
       },
     };
@@ -377,7 +452,10 @@ export async function runStartupBenchmarkForRuntime({
     `Platforma: ${environment.platform} (${environment.arch}) | CPU: ${environment.cpuModel} (${environment.cpuCores} jader) | RAM: ${environment.totalMemoryMB} MB`,
   );
   logInfo(
-    `Konfigurace: Warmup = ${warmupCount}, Měřené starty N = ${iterationCount}, Cooldown = ${cooldownMs} ms`,
+    `Konfigurace: Warmup = ${warmupCount}, Měřené starty N = ${iterationCount}, Cooldown = ${cooldownMs} ms` +
+      (typeof environment.baselineRssMB === "number"
+        ? ` | Základní RSS čerstvého procesu: ${environment.baselineRssMB.toFixed(2)} MB`
+        : ""),
   );
 
   const scenarioMap = buildRuntimeStartupScenarios(
@@ -389,7 +467,7 @@ export async function runStartupBenchmarkForRuntime({
   const allRawScenarios = {};
   const allSummaryScenarios = {};
 
-  const variantKeys = ["minimal", "realistic"];
+  const variantKeys = ["minimal", "realistic", "realisticTs"];
   for (let idx = 0; idx < variantKeys.length; idx++) {
     const vKey = variantKeys[idx];
     if (!config.scenarios[vKey]?.enabled) continue;

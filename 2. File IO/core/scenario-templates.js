@@ -38,10 +38,10 @@ export function createLargeFileScenarioTemplate({
   const filePath = path.join(scenarioDir, fileName);
   const totalSizeMB = bytesToMB(totalSizeBytes);
 
-  // Předgenerování náhodného 64KB chunku pro zápis a předalokování 64KB bufferu pro čtení mimo měřenou část
-  const chunkBuffer = generateRandomBuffer(chunkSizeBytes);
-  const readBuffer = generateRandomBuffer(chunkSizeBytes);
-  let runCounter = 0;
+  // Předgenerování deterministického 64KB chunku pro zápis a předalokování 64KB bufferu pro čtení mimo měřenou část
+  const chunkBuffer = generateRandomBuffer(chunkSizeBytes, 0x20260201);
+  const baseFirstByte = chunkBuffer[0];
+  const readBuffer = generateRandomBuffer(chunkSizeBytes, 0x20260202);
 
   return {
     id: "large-file-100mb",
@@ -55,14 +55,14 @@ export function createLargeFileScenarioTemplate({
     },
 
     async setup() {
-      runCounter = 0;
+      chunkBuffer[0] = baseFirstByte;
       await ensureCleanDir(scenarioDir);
     },
 
     async runIteration(iterationIndex) {
-      runCounter++;
-      // Lehká mutace prvního bajtu bufferu mimo měřený čas (prevence deduplikace / konstantní optimalizace mezi iteracemi)
-      chunkBuffer[0] = (chunkBuffer[0] + runCounter) & 0xff;
+      // Deterministická mutace prvního bajtu bufferu podle iterationIndex mimo měřený čas
+      // (nezávislá na počtu předchozích warmup cyklů -> 100% reprodukovatelný checksum)
+      chunkBuffer[0] = (baseFirstByte + iterationIndex) & 0xff;
 
       const rssBeforeBytes = getRssBytes();
 
@@ -78,13 +78,20 @@ export function createLargeFileScenarioTemplate({
 
       // 2. Měření sekvenčního čtení po blocích chunkSizeBytes do předalokovaného readBufferu
       const readStart = performance.now();
-      const bytesRead = await streamReadFile(
+      const readRes = await streamReadFile(
         filePath,
         chunkSizeBytes,
         readBuffer,
       );
       const readEnd = performance.now();
       const rssAfterBytes = getRssBytes();
+
+      const bytesRead =
+        typeof readRes === "object" && readRes !== null
+          ? readRes.bytesRead
+          : readRes;
+      const checksum =
+        typeof readRes === "object" && readRes !== null ? readRes.checksum : 1;
 
       if (bytesWritten !== totalSizeBytes || bytesRead !== totalSizeBytes) {
         throw new Error(
@@ -102,6 +109,7 @@ export function createLargeFileScenarioTemplate({
         fileCount: 1,
         writeMs: writeEnd - writeStart,
         readMs: readEnd - readStart,
+        checksum,
         rssBeforeBytes,
         rssAfterWriteBytes,
         rssAfterBytes,
@@ -133,12 +141,12 @@ export function createSmallFilesScenarioTemplate({
   const totalSizeBytes = fileCount * fileSizeBytes;
   const totalSizeMB = bytesToMB(totalSizeBytes);
 
-  // Předgenerování 4KB náhodného bufferu a cest k souborům mimo měřený interval (nulové alokace řetězců během iterací)
-  const fileBuffer = generateRandomBuffer(fileSizeBytes);
+  // Předgenerování deterministického 4KB bufferu a cest k souborům mimo měřený interval
+  const fileBuffer = generateRandomBuffer(fileSizeBytes, 0x20260203);
+  const baseSmallFirstByte = fileBuffer[0];
   const filePaths = Array.from({ length: fileCount }, (_, i) =>
     path.join(scenarioDir, `small_${String(i).padStart(4, "0")}.bin`),
   );
-  let runCounter = 0;
 
   return {
     id: "small-files-1000x4kb",
@@ -152,17 +160,16 @@ export function createSmallFilesScenarioTemplate({
     },
 
     async setup() {
-      runCounter = 0;
+      fileBuffer[0] = baseSmallFirstByte;
       await ensureCleanDir(scenarioDir);
     },
 
     async runIteration(iterationIndex) {
-      runCounter++;
       // Příprava složky před měřením (bez duplicitního mazání – složka byla smazána na konci předchozí iterace)
       await ensureDir(scenarioDir);
 
-      // Lehká mutace prvního bajtu bufferu mimo měřený čas (prevence deduplikace mezi iteracemi)
-      fileBuffer[0] = (fileBuffer[0] + runCounter) & 0xff;
+      // Deterministická mutace prvního bajtu bufferu podle iterationIndex mimo měřený čas
+      fileBuffer[0] = (baseSmallFirstByte + iterationIndex) & 0xff;
 
       const rssBeforeBytes = getRssBytes();
 
@@ -175,9 +182,8 @@ export function createSmallFilesScenarioTemplate({
       const rssAfterWriteBytes = getRssBytes();
 
       // 2. Měření paralelního čtení 1 000 souborů
-      // Z každého přečteného Uint8Array bufferu přečteme první a poslední bajt do Blackhole akumulátoru
-      // (aditivní součet se na rozdíl od XORu při sudém počtu 1 000 souborů nevyruší na nulu)
-      // a přičteme jeho délku přímo bez alokace pomocného 1000prvkového pole výsledků.
+      // Komutativní a asociativní 32bitový modulární součet zaručuje bitově identický checksum
+      // bez ohledu na pořadí dokončení asynchronních Promise v Promise.all.
       const readStart = performance.now();
       let checksum = 0;
       let bytesRead = 0;
@@ -191,6 +197,7 @@ export function createSmallFilesScenarioTemplate({
         ),
       );
       const readEnd = performance.now();
+      if (checksum === 0) checksum = 1;
       consumeBlackhole(checksum);
       const rssAfterBytes = getRssBytes();
 
@@ -210,6 +217,7 @@ export function createSmallFilesScenarioTemplate({
         fileCount,
         writeMs: writeEnd - writeStart,
         readMs: readEnd - readStart,
+        checksum,
         rssBeforeBytes,
         rssAfterWriteBytes,
         rssAfterBytes,

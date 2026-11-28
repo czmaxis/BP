@@ -61,11 +61,12 @@ const server = http.createServer((req, res) => {
 
     if (pathname === "/json") {
       const jsonBody = serializeUsersDataset();
+      const jsonBuf = Buffer.from(jsonBody, "utf-8");
       res.writeHead(200, {
         "Content-Type": "application/json",
-        "Content-Length": Buffer.byteLength(jsonBody, "utf-8"),
+        "Content-Length": jsonBuf.byteLength,
       });
-      res.end(jsonBody);
+      res.end(jsonBuf);
       return;
     }
 
@@ -78,11 +79,12 @@ const server = http.createServer((req, res) => {
         rssMB: round(bytesToMB(rssBytes), 3),
         environment: ENV_METADATA,
       });
+      const payloadBuf = Buffer.from(payload, "utf-8");
       res.writeHead(200, {
         "Content-Type": "application/json",
-        "Content-Length": Buffer.byteLength(payload, "utf-8"),
+        "Content-Length": payloadBuf.byteLength,
       });
-      res.end(payload);
+      res.end(payloadBuf);
       return;
     }
   } else if (method === "POST" && pathname === "/echo") {
@@ -97,21 +99,23 @@ const server = http.createServer((req, res) => {
             ? chunks[0].toString("utf-8")
             : Buffer.concat(chunks).toString("utf-8");
         const responseJson = processEchoPayload(rawBody);
+        const responseBuf = Buffer.from(responseJson, "utf-8");
         res.writeHead(200, {
           "Content-Type": "application/json",
-          "Content-Length": Buffer.byteLength(responseJson, "utf-8"),
+          "Content-Length": responseBuf.byteLength,
         });
-        res.end(responseJson);
+        res.end(responseBuf);
       } catch (err) {
         const errBody = JSON.stringify({
           error: "Invalid JSON payload",
           message: err.message,
         });
+        const errBuf = Buffer.from(errBody, "utf-8");
         res.writeHead(400, {
           "Content-Type": "application/json",
-          "Content-Length": Buffer.byteLength(errBody, "utf-8"),
+          "Content-Length": errBuf.byteLength,
         });
-        res.end(errBody);
+        res.end(errBuf);
       }
     });
     req.on("error", () => {

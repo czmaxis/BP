@@ -58,16 +58,27 @@ async function streamReadFile(filePath, chunkSizeBytes, preallocatedBuf) {
 
   try {
     while (true) {
-      const { bytesRead } = await fileHandle.read(buf, 0, chunkSizeBytes, null);
-      if (bytesRead === 0) break;
-      totalBytesRead += bytesRead;
+      let chunkRead = 0;
+      while (chunkRead < chunkSizeBytes) {
+        const { bytesRead } = await fileHandle.read(
+          buf,
+          chunkRead,
+          chunkSizeBytes - chunkRead,
+          null,
+        );
+        if (bytesRead === 0) break;
+        chunkRead += bytesRead;
+      }
+      if (chunkRead === 0) break;
+      totalBytesRead += chunkRead;
       checksum =
-        (Math.imul(checksum, 31) + buf[0] + buf[bytesRead - 1] + bytesRead) | 0;
+        (Math.imul(checksum, 31) + buf[0] + buf[chunkRead - 1] + chunkRead) | 0;
       buf[0] = 0;
-      buf[bytesRead - 1] = 0;
+      buf[chunkRead - 1] = 0;
     }
+    if (checksum === 0) checksum = 1;
     consumeBlackhole(checksum);
-    return totalBytesRead;
+    return { bytesRead: totalBytesRead, checksum };
   } finally {
     await fileHandle.close();
   }

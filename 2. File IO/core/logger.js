@@ -1,6 +1,10 @@
 import path from "node:path";
 import { getEnvironmentMetadata } from "./runtime.js";
-import { buildScenarioSummary } from "./stats.js";
+import {
+  buildScenarioSummary,
+  getBlackholeChecksum,
+  resetBlackholeChecksum,
+} from "./stats.js";
 import {
   ensureCleanDir,
   exportBenchmarkResults,
@@ -41,11 +45,12 @@ export function logInfo(message) {
 export function logIteration(phase, current, total, metrics) {
   const indexStr = `${String(current).padStart(2, " ")}/${String(total).padStart(2, " ")}`;
   const tag = phase === "WARMUP" ? "WARMUP" : "MĚŘENÍ";
+  const hexChecksum = `0x${(metrics.checksum >>> 0).toString(16).padStart(8, "0")}`;
   console.log(
     `  [${tag} ${indexStr}] ` +
       `Zápis: ${metrics.writeMs.toFixed(2).padStart(8, " ")} ms (${metrics.writeThroughputMBps.toFixed(1).padStart(7, " ")} MB/s) | ` +
       `Čtení: ${metrics.readMs.toFixed(2).padStart(8, " ")} ms (${metrics.readThroughputMBps.toFixed(1).padStart(7, " ")} MB/s) | ` +
-      `Celkem: ${metrics.totalMs.toFixed(2).padStart(8, " ")} ms | ` +
+      `Checksum: ${hexChecksum} | ` +
       `RSS po: ${metrics.rssAfterMB.toFixed(1)} MB`,
   );
 }
@@ -57,8 +62,11 @@ export function logIteration(phase, current, total, metrics) {
  * @param {object} summary
  */
 export function logScenarioSummary(scenarioTitle, summary) {
+  const hexChecksum =
+    summary.checksumHex ??
+    `0x${((summary.checksum ?? 0) >>> 0).toString(16).padStart(8, "0")}`;
   console.log(
-    `\n  Souhrnné výsledky – ${scenarioTitle} (N = ${summary.iterations}):`,
+    `\n  Souhrnné výsledky – ${scenarioTitle} (N = ${summary.iterations}, Checksum = ${hexChecksum}):`,
   );
   console.log(
     "  ──────────────────────────────────────────────────────────────────────",
@@ -138,22 +146,42 @@ export async function executeScenario(scenario, warmupCount, iterationCount) {
 
     // 2. Měřená fáze (N nezávislých iterací)
     const rawResults = [];
+    let scenarioChecksum = 0;
+
     for (let i = 1; i <= iterationCount; i++) {
       const metrics = await scenario.runIteration(i);
+      if (!Number.isInteger(metrics.checksum) || metrics.checksum === 0) {
+        throw new Error(
+          `Neplatný kontrolní součet (checksum=${metrics.checksum}) ve scénáři "${scenario.id}" (iterace ${i}).`,
+        );
+      }
+      scenarioChecksum =
+        (Math.imul(scenarioChecksum, 31) + metrics.checksum) | 0;
+      if (scenarioChecksum === 0) {
+        scenarioChecksum = metrics.checksum;
+      }
       rawResults.push(metrics);
       logIteration("RUN", i, iterationCount, metrics);
     }
 
-    const summary = buildScenarioSummary(scenario, rawResults, warmupCount);
+    const summary = buildScenarioSummary(
+      scenario,
+      rawResults,
+      warmupCount,
+      scenarioChecksum,
+    );
     logScenarioSummary(scenario.name, summary);
 
     return {
+      scenarioChecksum,
       raw: {
         scenarioId: scenario.id,
         name: scenario.name,
         config: scenario.config,
         warmupIterations: warmupCount,
         measuredIterations: iterationCount,
+        checksum: scenarioChecksum,
+        checksumHex: `0x${(scenarioChecksum >>> 0).toString(16).padStart(8, "0")}`,
         iterations: rawResults,
       },
       summary,
@@ -189,6 +217,7 @@ export async function runFileIoBenchmarkSuite({
   );
 
   await ensureCleanDir(tempDir);
+  resetBlackholeChecksum(0x20260201);
 
   const scenarios = [];
   if (config.scenarios.largeFile?.enabled) {
@@ -210,17 +239,19 @@ export async function runFileIoBenchmarkSuite({
 
   const allRawScenarios = {};
   const allSummaryScenarios = {};
+  let globalChecksum = 0;
 
   try {
     for (let sIdx = 0; sIdx < scenarios.length; sIdx++) {
       const scenario = scenarios[sIdx];
-      const { raw, summary } = await executeScenario(
+      const { raw, summary, scenarioChecksum } = await executeScenario(
         scenario,
         config.benchmark.warmupIterations,
         config.benchmark.measuredIterations,
       );
       allRawScenarios[scenario.id] = raw;
       allSummaryScenarios[scenario.id] = summary;
+      globalChecksum = (Math.imul(globalChecksum, 31) + scenarioChecksum) | 0;
 
       // Stabilizační pauza mezi scénáři (Varianta A -> Varianta B) pro vyprázdnění dirty pages v OS
       if (sIdx < scenarios.length - 1) {
@@ -231,16 +262,27 @@ export async function runFileIoBenchmarkSuite({
     await ensureCleanDir(tempDir);
   }
 
+  const blackholeState = getBlackholeChecksum();
+  const globalChecksumMeta = {
+    value: globalChecksum,
+    hex: `0x${(globalChecksum >>> 0).toString(16).padStart(8, "0")}`,
+    blackholeAccumulator: blackholeState,
+  };
+
   const { savedRawPath, savedSummaryPath } = await exportBenchmarkResults({
     resultsDir,
     category: config.category,
     environment,
     benchmarkConfig: config.benchmark,
+    globalChecksum: globalChecksumMeta,
     allRawScenarios,
     allSummaryScenarios,
   });
 
   logSection(`BENCHMARK ${environment.runtime.toUpperCase()} DOKONČEN`);
+  logInfo(
+    `Globální kontrolní součet (Checksum): ${globalChecksumMeta.hex} (${globalChecksumMeta.value})`,
+  );
   logInfo(
     `Surová data (N = ${config.benchmark.measuredIterations}) uložena do: ${savedRawPath}`,
   );

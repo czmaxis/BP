@@ -46,7 +46,6 @@ const DOCKER_TARGETS = [
       "--allow-read",
       "--allow-write",
       "--allow-sys",
-      "--allow-ffi",
       "scenarios/04-database/deno.ts",
     ],
     expectedRaw: "database_raw_deno.json",
@@ -200,6 +199,16 @@ async function main() {
     logSection(`2. SPUŠTĚNÍ KONTEJNERU: ${target.label} (${target.image})`);
 
     const containerName = `benchmark-db-${target.key}`;
+    const posixUserArgs =
+      typeof process.getuid === "function" &&
+      typeof process.getgid === "function"
+        ? [
+            "--user",
+            `${process.getuid()}:${process.getgid()}`,
+            "-e",
+            "HOME=/tmp",
+          ]
+        : [];
     const runArgs = [
       "run",
       "--rm",
@@ -208,6 +217,9 @@ async function main() {
       `--cpus=${options.cpus}`,
       `--memory=${options.memory}`,
       `--memory-swap=${options.memorySwap}`,
+      "--ulimit",
+      "nofile=65536:65536",
+      ...posixUserArgs,
       "-v",
       `${resultsDir}:/app/results`,
       target.image,

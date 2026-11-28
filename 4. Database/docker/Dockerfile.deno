@@ -10,4 +10,4 @@ COPY scenarios ./scenarios
 RUN mkdir -p /app/temp /app/results && chmod -R 777 /app/temp /app/results
 RUN deno cache scenarios/04-database/deno.ts
 
-CMD ["deno", "run", "--allow-read", "--allow-write", "--allow-sys", "--allow-ffi", "scenarios/04-database/deno.ts"]
+CMD ["deno", "run", "--allow-read", "--allow-write", "--allow-sys", "scenarios/04-database/deno.ts"]

@@ -1,8 +1,8 @@
 /**
  * Benchmark Kategorie 2: Souborové I/O operace – Nativní implementace pro Bun
  *
- * Využívá sdílené šablony z core/scenario-templates.js a core/logger.js a nativní I/O API prostředí Bun:
- * - Varianta A (100 MB): Bun.file(path).writer({ highWaterMark }) (FileSink) + fs.promises.open (fileHandle.read)
+ * Využívá sdílené šablony z core/scenario-templates.js a core/logger.js a sjednocené I/O API prostředí Bun:
+ * - Varianta A (100 MB): Nízkoúrovňový deskriptor fs.promises.open (fileHandle.write + fileHandle.read) pro 100% symetrii s Node.js a Denem
  * - Varianta B (1 000 x 4 KB): Bun.write(path, buffer) + Bun.file(path).bytes() v Promise.all
  *
  * Spuštění:
@@ -18,41 +18,37 @@ import { consumeBlackhole } from "../../core/stats.js";
 import { runFileIoBenchmarkSuite } from "../../core/logger.js";
 
 /**
- * Varianta A: Sekvenční proudový zápis pomocí nativního FileSink (Bun.file(path).writer)
+ * Varianta A: Sekvenční zápis po 64KB blocích pomocí nízkoúrovňového file descriptoru (fs.promises.open + fileHandle.write)
+ * pro 100% architektonickou symetrii se čtením i s implementacemi v Node.js a Denu.
  */
 async function bunStreamWriteFile(
   filePath: string,
-  chunkBuffer: Uint8Array,
+  chunkBuffer: Buffer,
   totalSizeBytes: number,
 ): Promise<number> {
-  const chunkSizeBytes = chunkBuffer.byteLength;
-  const writer = Bun.file(filePath).writer({ highWaterMark: chunkSizeBytes });
+  const fileHandle = await open(filePath, "w");
   let bytesWritten = 0;
 
   try {
     while (bytesWritten < totalSizeBytes) {
       const remaining = totalSizeBytes - bytesWritten;
-      const chunk =
-        remaining >= chunkSizeBytes
-          ? chunkBuffer
-          : chunkBuffer.subarray(0, remaining);
+      const chunkLength = Math.min(chunkBuffer.byteLength, remaining);
 
-      const writeResult = writer.write(chunk);
-      if (writeResult instanceof Promise) {
-        await writeResult;
+      let offset = 0;
+      while (offset < chunkLength) {
+        const { bytesWritten: written } = await fileHandle.write(
+          chunkBuffer,
+          offset,
+          chunkLength - offset,
+        );
+        offset += written;
       }
-      bytesWritten += chunk.byteLength;
+      bytesWritten += chunkLength;
     }
 
-    await writer.end();
     return bytesWritten;
-  } catch (err) {
-    try {
-      await writer.end();
-    } catch {
-      // Ignorujeme při úklidu po chybě
-    }
-    throw err;
+  } finally {
+    await fileHandle.close();
   }
 }
 
@@ -63,7 +59,7 @@ async function bunStreamReadFile(
   filePath: string,
   chunkSizeBytes: number,
   preallocatedBuf?: Buffer,
-): Promise<number> {
+): Promise<{ bytesRead: number; checksum: number }> {
   const buf =
     preallocatedBuf && preallocatedBuf.byteLength === chunkSizeBytes
       ? preallocatedBuf
@@ -74,16 +70,27 @@ async function bunStreamReadFile(
 
   try {
     while (true) {
-      const { bytesRead } = await fileHandle.read(buf, 0, chunkSizeBytes, null);
-      if (bytesRead === 0) break;
-      totalBytesRead += bytesRead;
+      let chunkRead = 0;
+      while (chunkRead < chunkSizeBytes) {
+        const { bytesRead } = await fileHandle.read(
+          buf,
+          chunkRead,
+          chunkSizeBytes - chunkRead,
+          null,
+        );
+        if (bytesRead === 0) break;
+        chunkRead += bytesRead;
+      }
+      if (chunkRead === 0) break;
+      totalBytesRead += chunkRead;
       checksum =
-        (Math.imul(checksum, 31) + buf[0] + buf[bytesRead - 1] + bytesRead) | 0;
+        (Math.imul(checksum, 31) + buf[0] + buf[chunkRead - 1] + chunkRead) | 0;
       buf[0] = 0;
-      buf[bytesRead - 1] = 0;
+      buf[chunkRead - 1] = 0;
     }
+    if (checksum === 0) checksum = 1;
     consumeBlackhole(checksum);
-    return totalBytesRead;
+    return { bytesRead: totalBytesRead, checksum };
   } finally {
     await fileHandle.close();
   }
@@ -97,7 +104,7 @@ function createLargeFileScenarioBun(options: Record<string, unknown>) {
     ...options,
     subDir: "large_file_bun",
     description:
-      "Sekvenční zápis (Bun.file().writer() FileSink) a čtení (fs.promises.open + fileHandle.read) jednoho 100MB binárního souboru (64KB bloky).",
+      "Sekvenční zápis (fs.promises.open + fileHandle.write) a čtení (fs.promises.open + fileHandle.read) jednoho 100MB binárního souboru (64KB bloky).",
     streamWriteFile: bunStreamWriteFile,
     streamReadFile: bunStreamReadFile,
   });

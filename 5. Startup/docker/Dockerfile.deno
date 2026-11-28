@@ -1,5 +1,10 @@
-# Oficiální obraz Deno se zafixovanou verzí (stejný základ Debian libc jako u Node.js a Bun)
+# Sjednocený neutrální rodičovský orchestrátor (Node.js 22 spawnSync) + Deno (Debian Bookworm)
+FROM node:22.9.0-bookworm-slim AS node_host
 FROM denoland/deno:debian-2.9.8
+
+RUN apt-get update && apt-get install -y --no-install-recommends libstdc++6 && rm -rf /var/lib/apt/lists/*
+COPY --from=node_host /usr/local/bin/node /usr/local/bin/node
+RUN node --version
 
 WORKDIR /app
 
@@ -11,10 +16,11 @@ COPY scenarios ./scenarios
 
 RUN mkdir -p /app/results /app/.deno_cache && chmod -R 777 /app/results /app/.deno_cache
 
-# Předehřátí interní cache DENO_DIR během buildu obrazu, aby první spuštění v kontejneru
-# nekompilovalo ani nestahovalo metadata
-RUN deno cache scenarios/05-startup/deno-minimal.ts scenarios/05-startup/deno-realistic.ts && \
-    deno run scenarios/05-startup/deno-minimal.ts && \
-    deno run scenarios/05-startup/deno-realistic.ts
+# Předehřátí interní cache DENO_DIR pro všechny 3 varianty (.mjs i .ts) během buildu obrazu
+RUN deno cache scenarios/05-startup/deno-minimal.mjs scenarios/05-startup/deno-realistic.mjs scenarios/05-startup/deno-realistic.ts && \
+    deno run scenarios/05-startup/deno-minimal.mjs && \
+    deno run scenarios/05-startup/deno-realistic.mjs && \
+    deno run scenarios/05-startup/deno-realistic.ts && \
+    chmod -R 777 /app/.deno_cache
 
-CMD ["deno", "run", "--allow-read", "--allow-write", "--allow-run", "--allow-sys", "--allow-env", "runner.js", "--runtime=deno"]
+CMD ["node", "runner.js", "--runtime=deno"]

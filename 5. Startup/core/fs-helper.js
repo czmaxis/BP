@@ -61,10 +61,18 @@ export async function loadConfig(projectRoot = process.cwd()) {
       }
       config.benchmark.startupIterations = parsed;
     } else if (arg.startsWith("--scenario=")) {
-      const sc = arg.split("=")[1].toLowerCase();
+      const rawSc = arg.split("=")[1].toLowerCase();
+      const scMap = {
+        minimal: "minimal",
+        realistic: "realistic",
+        "realistic-ts": "realisticTs",
+        realisticts: "realisticTs",
+        ts: "realisticTs",
+      };
+      const sc = scMap[rawSc] ?? rawSc;
       if (!config.scenarios[sc]) {
         throw new Error(
-          `Neznámý scénář "${sc}". Povolené hodnoty: minimal, realistic.`,
+          `Neznámý scénář "${rawSc}". Povolené hodnoty: minimal, realistic, realistic-ts.`,
         );
       }
       for (const key of Object.keys(config.scenarios)) {

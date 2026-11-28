@@ -21,6 +21,9 @@ let blackholeAccumulator = 0;
 export function consumeBlackhole(value) {
   blackholeAccumulator =
     (Math.imul(blackholeAccumulator, 31) + (value | 0)) | 0;
+  if (blackholeAccumulator === 0) {
+    blackholeAccumulator = 0x5a5a5a5a;
+  }
   return blackholeAccumulator;
 }
 
@@ -31,6 +34,15 @@ export function consumeBlackhole(value) {
  */
 export function getBlackholeChecksum() {
   return blackholeAccumulator;
+}
+
+/**
+ * Resetuje globální Blackhole akumulátor.
+ *
+ * @param {number} [seed=0]
+ */
+export function resetBlackholeChecksum(seed = 0) {
+  blackholeAccumulator = seed | 0;
 }
 
 /**
@@ -98,7 +110,7 @@ export function calculatePercentile(sortedValues, percentile) {
 export function calculateStats(
   values,
   decimals = 3,
-  { lowerIsBetter = true, useHarmonicMean = false } = {},
+  { lowerIsBetter = true, useHarmonicMean = false, isDifferential = false } = {},
 ) {
   const count = values.length;
   if (count === 0) {
@@ -139,9 +151,11 @@ export function calculateStats(
       : calcArithmeticMean(arr);
 
   const arithmeticMean = calcArithmeticMean(sortedAsc);
-  const harmonicMean = allPositive
-    ? calcHarmonicMean(sortedAsc)
-    : arithmeticMean;
+  const harmonicMean = isDifferential
+    ? 0
+    : allPositive
+      ? calcHarmonicMean(sortedAsc)
+      : arithmeticMean;
   const mean = computeAverage(sortedAsc);
 
   // Výběrová směrodatná odchylka (sample standard deviation, N - 1)
@@ -163,17 +177,27 @@ export function calculateStats(
       stdDev = Math.sqrt(variance);
     }
   }
-  const cvPercent = mean !== 0 ? (stdDev / Math.abs(mean)) * 100 : 0;
+  const cvPercent =
+    isDifferential || mean === 0 ? 0 : (stdDev / Math.abs(mean)) * 100;
 
-  // Mezikvartilové rozpětí (IQR = Q3 - Q1) a detekce odlehlých hodnot (Tukey 1.5 * IQR)
+  // Mezikvartilové rozpětí (IQR = Q3 - Q1) a detekce odlehlých hodnot (Tukey 1.5 * IQR;
+  // u harmonického průměru nad převrácenými hodnotami, shodně se všemi ostatními kategoriemi)
   const q1 = calculatePercentile(sortedAsc, 25);
   const q3 = calculatePercentile(sortedAsc, 75);
   const iqr = q3 - q1;
-  const lowerFence = q1 - 1.5 * iqr;
-  const upperFence = q3 + 1.5 * iqr;
+
+  const outlierSample =
+    useHarmonicMean && allPositive
+      ? [...sortedAsc.map((v) => 1 / v)].sort((a, b) => a - b)
+      : sortedAsc;
+  const oq1 = calculatePercentile(outlierSample, 25);
+  const oq3 = calculatePercentile(outlierSample, 75);
+  const oiqr = oq3 - oq1;
+  const lowerFence = oq1 - 1.5 * oiqr;
+  const upperFence = oq3 + 1.5 * oiqr;
   const outliersCount =
-    iqr > 0
-      ? sortedAsc.filter((v) => v < lowerFence || v > upperFence).length
+    oiqr > 0
+      ? outlierSample.filter((v) => v < lowerFence || v > upperFence).length
       : 0;
 
   // 10% oříznutý průměr (Trimmed Mean) odolný vůči extrémním špičkám
@@ -211,6 +235,7 @@ export function computeIterationMetrics({
   fileCount = 1,
   writeMs,
   readMs,
+  checksum = 1,
   rssBeforeBytes,
   rssAfterWriteBytes,
   rssAfterBytes,
@@ -244,6 +269,7 @@ export function computeIterationMetrics({
     writeOpsPerSec: round(fileCount / writeSec, opsDecimals),
     readOpsPerSec: round(fileCount / readSec, opsDecimals),
     totalOpsPerSec: round((fileCount * 2) / totalSec, opsDecimals),
+    checksum,
     rssBeforeBytes,
     rssAfterWriteBytes,
     rssAfterBytes,
@@ -264,6 +290,7 @@ export function buildScenarioSummary(
   scenario,
   rawIterations,
   warmupIterations,
+  scenarioChecksum = 0,
 ) {
   const metricDefs = [
     { key: "writeMs", lowerIsBetter: true, useHarmonicMean: false },
@@ -279,15 +306,26 @@ export function buildScenarioSummary(
     { key: "rssAfterWriteMB", lowerIsBetter: true, useHarmonicMean: false },
     { key: "rssAfterMB", lowerIsBetter: true, useHarmonicMean: false },
     { key: "rssPeakMB", lowerIsBetter: true, useHarmonicMean: false },
-    { key: "rssDeltaMB", lowerIsBetter: true, useHarmonicMean: false },
+    {
+      key: "rssDeltaMB",
+      lowerIsBetter: true,
+      useHarmonicMean: false,
+      isDifferential: true,
+    },
   ];
 
   const metricsSummary = {};
-  for (const { key, lowerIsBetter, useHarmonicMean } of metricDefs) {
+  for (const {
+    key,
+    lowerIsBetter,
+    useHarmonicMean,
+    isDifferential = false,
+  } of metricDefs) {
     const values = rawIterations.map((item) => Number(item[key]));
     metricsSummary[key] = calculateStats(values, 3, {
       lowerIsBetter,
       useHarmonicMean,
+      isDifferential,
     });
   }
 
@@ -298,6 +336,8 @@ export function buildScenarioSummary(
     config: scenario.config,
     warmupIterations,
     iterations: rawIterations.length,
+    checksum: scenarioChecksum,
+    checksumHex: `0x${(scenarioChecksum >>> 0).toString(16).padStart(8, "0")}`,
     metrics: metricsSummary,
   };
 }

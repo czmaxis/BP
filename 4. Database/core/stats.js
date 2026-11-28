@@ -97,7 +97,7 @@ export function calculatePercentile(sortedValues, percentile) {
 export function calculateStats(
   values,
   decimals = 3,
-  { lowerIsBetter = true, useHarmonicMean = false } = {},
+  { lowerIsBetter = true, useHarmonicMean = false, isDifferential = false } = {},
 ) {
   const count = values.length;
   if (count === 0) {
@@ -138,9 +138,11 @@ export function calculateStats(
       : calcArithmeticMean(arr);
 
   const arithmeticMean = calcArithmeticMean(sortedAsc);
-  const harmonicMean = allPositive
-    ? calcHarmonicMean(sortedAsc)
-    : arithmeticMean;
+  const harmonicMean = isDifferential
+    ? 0
+    : allPositive
+      ? calcHarmonicMean(sortedAsc)
+      : arithmeticMean;
   const mean = computeAverage(sortedAsc);
 
   let stdDev = 0;
@@ -159,7 +161,8 @@ export function calculateStats(
       stdDev = Math.sqrt(variance);
     }
   }
-  const cvPercent = mean !== 0 ? (stdDev / Math.abs(mean)) * 100 : 0;
+  const cvPercent =
+    !isDifferential && mean !== 0 ? (stdDev / Math.abs(mean)) * 100 : 0;
 
   const q1 = calculatePercentile(sortedAsc, 25);
   const q3 = calculatePercentile(sortedAsc, 75);
@@ -252,15 +255,26 @@ export function buildDbScenarioSummary(
     { key: "rssBeforeMB", lowerIsBetter: true, useHarmonicMean: false },
     { key: "rssAfterMB", lowerIsBetter: true, useHarmonicMean: false },
     { key: "rssPeakMB", lowerIsBetter: true, useHarmonicMean: false },
-    { key: "rssDeltaMB", lowerIsBetter: true, useHarmonicMean: false },
+    {
+      key: "rssDeltaMB",
+      lowerIsBetter: true,
+      useHarmonicMean: false,
+      isDifferential: true,
+    },
   ];
 
   const metricsSummary = {};
-  for (const { key, lowerIsBetter, useHarmonicMean } of metricDefs) {
+  for (const {
+    key,
+    lowerIsBetter,
+    useHarmonicMean,
+    isDifferential = false,
+  } of metricDefs) {
     const values = rawIterations.map((item) => Number(item[key]));
     metricsSummary[key] = calculateStats(values, 3, {
       lowerIsBetter,
       useHarmonicMean,
+      isDifferential,
     });
   }
 

@@ -100,8 +100,8 @@ function validateMethodologyConsistency(loadedRuntimes) {
  * Vykreslí porovnávací tabulku jednoho HTTP endpointu napříč dostupnými běhovými prostředími.
  */
 function printScenarioComparison(scenarioId, scenarioTitle, loadedRuntimes) {
-  const line = "═".repeat(108);
-  const thinLine = "─".repeat(108);
+  const line = "═".repeat(120);
+  const thinLine = "─".repeat(120);
 
   console.log(`\n${line}`);
   console.log(`  SROVNÁNÍ BĚHOVÝCH PROSTŘEDÍ – ${scenarioTitle}`);
@@ -111,6 +111,7 @@ function printScenarioComparison(scenarioId, scenarioTitle, loadedRuntimes) {
     `  ${padRight("Metrika", 26)} | ` +
       `${padRight("Běhové prostředí", 16)} | ` +
       `${padLeft("Medián (p50)", 13)} | ` +
+      `${padLeft("IQR", 9)} | ` +
       `${padLeft("p95", 11)} | ` +
       `${padLeft("Tail (p99)", 11)} | ` +
       `${padLeft("Průměr ± σ", 19)}`,
@@ -191,7 +192,7 @@ function printScenarioComparison(scenarioId, scenarioTitle, loadedRuntimes) {
 
       if (!m) {
         console.log(
-          `  ${metricCell} | ${padRight(rt.label, 16)} | ${padLeft("N/A", 13)} | ${padLeft("N/A", 11)} | ${padLeft("N/A", 11)} | ${padLeft("N/A", 19)}`,
+          `  ${metricCell} | ${padRight(rt.label, 16)} | ${padLeft("N/A", 13)} | ${padLeft("N/A", 9)} | ${padLeft("N/A", 11)} | ${padLeft("N/A", 11)} | ${padLeft("N/A", 19)}`,
         );
         return;
       }
@@ -207,6 +208,7 @@ function printScenarioComparison(scenarioId, scenarioTitle, loadedRuntimes) {
         `  ${metricCell} | ` +
           `${padRight(rtName, 16)} | ` +
           `${padLeft(formatNum(m.p50, 2), 13)} | ` +
+          `${padLeft(formatNum(m.iqr, 2), 9)} | ` +
           `${padLeft(formatNum(m.p95, 2), 11)} | ` +
           `${padLeft(tailValue, 11)} | ` +
           `${padLeft(meanStd, 19)}`,

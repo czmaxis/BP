@@ -16,6 +16,9 @@ let blackholeAccumulator = 0;
 export function consumeBlackhole(value) {
   blackholeAccumulator =
     (Math.imul(blackholeAccumulator, 31) + (value | 0)) | 0;
+  if (blackholeAccumulator === 0) {
+    blackholeAccumulator = 0x5a5a5a5a;
+  }
   return blackholeAccumulator;
 }
 
@@ -26,6 +29,15 @@ export function consumeBlackhole(value) {
  */
 export function getBlackholeChecksum() {
   return blackholeAccumulator;
+}
+
+/**
+ * Resetuje globální Blackhole akumulátor.
+ *
+ * @param {number} [seed=0]
+ */
+export function resetBlackholeChecksum(seed = 0) {
+  blackholeAccumulator = seed | 0;
 }
 
 /**
@@ -89,7 +101,7 @@ export function calculatePercentile(sortedValues, percentile) {
 export function calculateStats(
   values,
   decimals = 3,
-  { lowerIsBetter = true, useHarmonicMean = false } = {},
+  { lowerIsBetter = true, useHarmonicMean = false, isDifferential = false } = {},
 ) {
   const count = values.length;
   if (count === 0) {
@@ -130,9 +142,11 @@ export function calculateStats(
       : calcArithmeticMean(arr);
 
   const arithmeticMean = calcArithmeticMean(sortedAsc);
-  const harmonicMean = allPositive
-    ? calcHarmonicMean(sortedAsc)
-    : arithmeticMean;
+  const harmonicMean = isDifferential
+    ? 0
+    : allPositive
+      ? calcHarmonicMean(sortedAsc)
+      : arithmeticMean;
   const mean = computeAverage(sortedAsc);
 
   let stdDev = 0;
@@ -151,7 +165,8 @@ export function calculateStats(
       stdDev = Math.sqrt(variance);
     }
   }
-  const cvPercent = mean !== 0 ? (stdDev / Math.abs(mean)) * 100 : 0;
+  const cvPercent =
+    isDifferential || mean === 0 ? 0 : (stdDev / Math.abs(mean)) * 100;
 
   const q1 = calculatePercentile(sortedAsc, 25);
   const q3 = calculatePercentile(sortedAsc, 75);

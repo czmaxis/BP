@@ -37,6 +37,9 @@ export const ROLES = ["admin", "developer", "analyst", "manager", "auditor"];
 export const INIT_SCHEMA_SQL = `
   PRAGMA journal_mode = WAL;
   PRAGMA synchronous = NORMAL;
+  PRAGMA cache_size = -16000;
+  PRAGMA temp_store = MEMORY;
+  PRAGMA mmap_size = 0;
 
   CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -133,6 +136,7 @@ export function createBatchInsertScenarioTemplate({
 
   let currentDb = null;
   let currentDbPath = "";
+  let lastInsertStmt = null;
   let runSeq = 0;
 
   return {
@@ -143,6 +147,9 @@ export function createBatchInsertScenarioTemplate({
       batchSize,
       journalMode: "WAL",
       synchronous: "NORMAL",
+      cacheSizeKiB: 16000,
+      tempStore: "MEMORY",
+      mmapSize: 0,
     },
 
     async setup() {
@@ -176,6 +183,7 @@ export function createBatchInsertScenarioTemplate({
      */
     runIteration() {
       const insertStmt = currentDb.prepare(INSERT_USER_SQL);
+      lastInsertStmt = insertStmt;
       try {
         currentDb.exec("BEGIN TRANSACTION;");
         for (let i = 0; i < batchSize; i++) {
@@ -197,8 +205,6 @@ export function createBatchInsertScenarioTemplate({
           // Ignorujeme chybu při rollbacku
         }
         throw err;
-      } finally {
-        insertStmt.finalize?.();
       }
 
       return {
@@ -213,6 +219,10 @@ export function createBatchInsertScenarioTemplate({
     async finishIteration(stepIndex) {
       let checksum = 0;
       try {
+        if (lastInsertStmt) {
+          lastInsertStmt.finalize?.();
+          lastInsertStmt = null;
+        }
         const verifyStmt = currentDb.prepare(
           "SELECT COUNT(*) AS cnt, SUM(CAST(score * 16 AS INTEGER)) AS sumScoreInt, SUM(created_at % 10000) AS sumCreated FROM users",
         );
@@ -282,6 +292,8 @@ export function createComplexSelectScenarioTemplate({
 
   let currentDb = null;
   let currentDbPath = "";
+  let lastSelectStmt = null;
+  let lastAggStmt = null;
   let runSeq = 0;
 
   return {
@@ -294,6 +306,9 @@ export function createComplexSelectScenarioTemplate({
       queryLimit,
       journalMode: "WAL",
       synchronous: "NORMAL",
+      cacheSizeKiB: 16000,
+      tempStore: "MEMORY",
+      mmapSize: 0,
     },
 
     async setup() {
@@ -343,61 +358,58 @@ export function createComplexSelectScenarioTemplate({
     runIteration(stepIndex) {
       const selectStmt = currentDb.prepare(SELECT_USERS_SQL);
       const aggStmt = currentDb.prepare(SELECT_AGG_SQL);
+      lastSelectStmt = selectStmt;
+      lastAggStmt = aggStmt;
 
       let checksum = (stepIndex * 0x9e3779b9) | 0;
       let totalRowsMaterialized = 0;
       const detailQueries = Math.max(1, queriesPerIteration - 5);
 
-      try {
-        // 1. Série detailních dotazů s WHERE role = ? AND score > ? ORDER BY score DESC LIMIT 500
-        for (let q = 0; q < detailQueries; q++) {
-          const role = ROLES[(q + stepIndex) % ROLES.length];
-          const minScore = ((q * 37 + stepIndex * 11) % 600) + 50.0;
-          const rows = selectStmt.all(role, minScore, queryLimit);
+      // 1. Série detailních dotazů s WHERE role = ? AND score > ? ORDER BY score DESC LIMIT 500
+      for (let q = 0; q < detailQueries; q++) {
+        const role = ROLES[(q + stepIndex) % ROLES.length];
+        const minScore = ((q * 37 + stepIndex * 11) % 600) + 50.0;
+        const rows = selectStmt.all(role, minScore, queryLimit);
 
-          const len = rows.length;
-          totalRowsMaterialized += len;
+        const len = rows.length;
+        totalRowsMaterialized += len;
 
-          if (len > 0) {
-            const first = rows[0];
-            const middle = rows[len >>> 1];
-            const last = rows[len - 1];
-            const scoreSumInt =
-              (Math.round(first.score * 16) +
-                Math.round(middle.score * 16) +
-                Math.round(last.score * 16)) |
-              0;
+        if (len > 0) {
+          const first = rows[0];
+          const middle = rows[len >>> 1];
+          const last = rows[len - 1];
+          const scoreSumInt =
+            (Math.round(first.score * 16) +
+              Math.round(middle.score * 16) +
+              Math.round(last.score * 16)) |
+            0;
 
-            checksum =
-              (Math.imul(checksum, 31) +
-                len +
-                first.id +
-                last.id +
-                scoreSumInt +
-                first.username.length +
-                last.payload.length) |
-              0;
-          }
+          checksum =
+            (Math.imul(checksum, 31) +
+              len +
+              first.id +
+              last.id +
+              scoreSumInt +
+              first.username.length +
+              last.payload.length) |
+            0;
         }
+      }
 
-        // 2. Série 5 agregačních dotazů (GROUP BY role)
-        for (let a = 0; a < 5; a++) {
-          const minScore = (a * 120 + (stepIndex % 50)) * 1.0;
-          const aggRows = aggStmt.all(minScore);
-          totalRowsMaterialized += aggRows.length;
+      // 2. Série 5 agregačních dotazů (GROUP BY role)
+      for (let a = 0; a < 5; a++) {
+        const minScore = (a * 120 + (stepIndex % 50)) * 1.0;
+        const aggRows = aggStmt.all(minScore);
+        totalRowsMaterialized += aggRows.length;
 
-          for (let j = 0; j < aggRows.length; j++) {
-            const ar = aggRows[j];
-            checksum =
-              (Math.imul(checksum, 31) +
-                Number(ar.total_count) +
-                (Number(ar.sum_score_int) | 0)) |
-              0;
-          }
+        for (let j = 0; j < aggRows.length; j++) {
+          const ar = aggRows[j];
+          checksum =
+            (Math.imul(checksum, 31) +
+              Number(ar.total_count) +
+              (Number(ar.sum_score_int) | 0)) |
+            0;
         }
-      } finally {
-        selectStmt.finalize?.();
-        aggStmt.finalize?.();
       }
 
       if (checksum === 0) checksum = 1;
@@ -415,6 +427,14 @@ export function createComplexSelectScenarioTemplate({
      */
     async finishIteration(_stepIndex, runResult) {
       try {
+        if (lastSelectStmt) {
+          lastSelectStmt.finalize?.();
+          lastSelectStmt = null;
+        }
+        if (lastAggStmt) {
+          lastAggStmt.finalize?.();
+          lastAggStmt = null;
+        }
         if (currentDb) {
           currentDb.close();
           currentDb = null;

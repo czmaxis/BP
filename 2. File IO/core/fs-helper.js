@@ -4,37 +4,63 @@
  * Plně kompatibilní s Node.js, Deno i Bun.
  */
 
-import { randomFillSync } from "node:crypto";
 import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { detectRuntime, getCliArgs } from "./runtime.js";
 
 /**
- * Vygeneruje binární buffer (Buffer / Uint8Array) naplněný kryptograficky náhodnými bajty.
- * Použití náhodných dat brání optimalizacím souborového systému (sparse files, deduplikace nulových bloků).
- * Volá se před samotným měřením, aby režie RNG neovlivnila měřený čas I/O.
+ * Deterministický 32bitový pseudonáhodný generátor (Mulberry32).
+ * Zajišťuje bitově identická vysokooentropická binární data v Node.js, Deno i Bun.
+ *
+ * @param {number} [seed=0x20260201]
+ * @returns {() => number}
+ */
+export function createSeededPrng(seed = 0x20260201) {
+  let state = seed >>> 0;
+  return function nextUint32() {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return (t ^ (t >>> 14)) >>> 0;
+  };
+}
+
+/**
+ * Vygeneruje binární buffer (Buffer / Uint8Array) naplněný deterministickými pseudonáhodnými bajty (Mulberry32).
+ * Vysoká entropie brání optimalizacím souborového systému (sparse files, komprese nulových bloků)
+ * a pevný seed zároveň garantuje 100% bitovou shodu vstupních dat i kontrolních součtů napříč Node.js, Deno a Bun.
+ * Volá se před samotným měřením, aby režie PRNG neovlivnila měřený čas I/O.
  *
  * @param {number} sizeBytes Velikost bufferu v bajtech
+ * @param {number} [seed=0x20260201] Seed deterministického generátoru
  * @returns {Buffer | Uint8Array}
  */
-export function generateRandomBuffer(sizeBytes) {
-  if (
-    detectRuntime() === "deno" &&
-    typeof crypto?.getRandomValues === "function"
-  ) {
-    const buffer = new Uint8Array(sizeBytes);
-    const maxQuota = 65536;
-    for (let offset = 0; offset < sizeBytes; offset += maxQuota) {
-      const length = Math.min(maxQuota, sizeBytes - offset);
-      crypto.getRandomValues(buffer.subarray(offset, offset + length));
-    }
-    return buffer;
-  }
+export function generateRandomBuffer(sizeBytes, seed = 0x20260201) {
+  const prng = createSeededPrng(seed);
+  // V Node.js a Bunu Buffer.allocUnsafeSlow zajišťuje samostatný nepoolovaný ArrayBuffer (byteOffset === 0),
+  // identicky k new Uint8Array(sizeBytes) v Denu.
+  const buffer =
+    detectRuntime() === "deno"
+      ? new Uint8Array(sizeBytes)
+      : Buffer.allocUnsafeSlow(sizeBytes);
 
-  // Použití Buffer.allocUnsafeSlow zajišťuje samostatný nepoolovaný ArrayBuffer (byteOffset === 0)
-  // i pro malé velikosti (< 4 KB), identicky k new Uint8Array(sizeBytes) v Denu.
-  const buffer = Buffer.allocUnsafeSlow(sizeBytes);
-  randomFillSync(buffer);
+  let offset = 0;
+  const limit4 = sizeBytes - (sizeBytes % 4);
+  while (offset < limit4) {
+    const word = prng();
+    buffer[offset] = word & 0xff;
+    buffer[offset + 1] = (word >>> 8) & 0xff;
+    buffer[offset + 2] = (word >>> 16) & 0xff;
+    buffer[offset + 3] = (word >>> 24) & 0xff;
+    offset += 4;
+  }
+  if (offset < sizeBytes) {
+    let word = prng();
+    while (offset < sizeBytes) {
+      buffer[offset++] = word & 0xff;
+      word >>>= 8;
+    }
+  }
   return buffer;
 }
 
@@ -204,6 +230,7 @@ export async function exportBenchmarkResults({
   category,
   environment,
   benchmarkConfig,
+  globalChecksum,
   allRawScenarios,
   allSummaryScenarios,
   filePrefix = "file_io",
@@ -216,6 +243,7 @@ export async function exportBenchmarkResults({
     category,
     environment,
     benchmarkConfig,
+    globalChecksum,
     scenarios: allRawScenarios,
   };
 
@@ -223,6 +251,7 @@ export async function exportBenchmarkResults({
     category,
     environment,
     benchmarkConfig,
+    globalChecksum,
     scenarios: allSummaryScenarios,
   };
 

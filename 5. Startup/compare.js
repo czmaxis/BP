@@ -224,8 +224,11 @@ async function main() {
 
   for (const rt of loadedRuntimes) {
     const cfg = rt.data.benchmarkConfig ?? {};
+    const baseRss = rt.data.environment?.baselineRssMB;
+    const rssStr =
+      typeof baseRss === "number" ? `, Základní RSS = ${baseRss.toFixed(2)} MB` : "";
     console.log(
-      `  • ${padRight(rt.label, 10)} : ${rt.version} (N = ${cfg.measuredIterations ?? 100}, Warmup = ${cfg.warmupIterations ?? 3}, Cooldown = ${cfg.cooldownMs ?? 12} ms)`,
+      `  • ${padRight(rt.label, 10)} : ${rt.version} (N = ${cfg.measuredIterations ?? 100}, Warmup = ${cfg.warmupIterations ?? 3}, Cooldown = ${cfg.cooldownMs ?? 12} ms${rssStr})`,
     );
   }
   console.log("  (★ označuje nejlepší medián p50 v dané disciplíně)");
@@ -235,11 +238,15 @@ async function main() {
   const scenarioDefs = [
     {
       id: "startup-minimal",
-      title: "Varianta A: Minimální studený start (minimal – výpis 'ready')",
+      title: "Varianta A: Minimální studený start (minimal – čisté ESM .mjs, výpis 'ready')",
     },
     {
       id: "startup-realistic",
-      title: "Varianta B: Reálný modulární start s TypeScriptem (realistic – multi-modul + validace)",
+      title: "Varianta B: Reálný modulární start s čistým JavaScriptem (realistic – multi-modul .mjs + validace)",
+    },
+    {
+      id: "startup-realistic-ts",
+      title: "Varianta C: Reálný modulární start s nativním TypeScriptem (realistic-ts – multi-modul .ts + validace)",
     },
   ];
 

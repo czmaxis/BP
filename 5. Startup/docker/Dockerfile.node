@@ -9,8 +9,9 @@ COPY scenarios ./scenarios
 
 RUN mkdir -p /app/results && chmod -R 777 /app/results
 
-# Předehřátí ověřením obou testovacích skriptů během sestavení obrazu
+# Předehřátí ověřením všech tří testovacích skriptů během sestavení obrazu
 RUN node scenarios/05-startup/node-minimal.mjs && \
+    node scenarios/05-startup/node-realistic.mjs && \
     node --experimental-strip-types --no-warnings scenarios/05-startup/node-realistic.ts
 
 ENV NODE_ENV=production

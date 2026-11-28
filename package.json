@@ -17,7 +17,8 @@
     "bench:06-workers": "node runner.js --category=06-workers",
     "benchmark:docker": "node runner-docker.js",
     "benchmark:docker:quick": "node runner-docker.js --quick",
-    "compare": "node compare.js"
+    "compare": "node compare.js",
+    "clean:results": "node -e \"import('node:fs/promises').then(async fs => { for (const d of ['./results','./1. HTTP/results','./2. File IO/results','./3. CPU/results','./4. Database/results','./5. Startup/results','./6. Workers/results']) await fs.rm(d, { recursive: true, force: true }); })\""
   },
   "engines": {
     "node": ">=22.6.0"

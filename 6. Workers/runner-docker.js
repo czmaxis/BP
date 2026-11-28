@@ -10,6 +10,7 @@
  */
 
 import { access, mkdir, readFile, stat } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveBinary, runExternalCommand } from "./core/process.js";
@@ -169,6 +170,14 @@ async function main() {
     );
   }
 
+  const hostCores = os.cpus().length;
+  const requestedCpus = Number.parseFloat(options.cpus);
+  if (Number.isFinite(requestedCpus) && hostCores < requestedCpus) {
+    console.warn(
+      `  [VAROVÁNÍ] Hostitelský systém má pouze ${hostCores} logických jader, ale kontejner vyžaduje --cpus=${options.cpus} (pro W = 4 paralelní vlákna). Na VPS použijte alespoň ${requestedCpus} vCPU nebo upravte --cpus=${hostCores}.`,
+    );
+  }
+
   logInfo(
     `Limity kontejneru: --cpus=${options.cpus} --memory=${options.memory} --memory-swap=${options.memorySwap}`,
   );
@@ -190,6 +199,10 @@ async function main() {
     logSection(`2. SPUŠTĚNÍ KONTEJNERU: ${target.label} (${target.image})`);
 
     const containerName = `benchmark-workers-${target.key}`;
+    const userFlags =
+      typeof process.getuid === "function" && typeof process.getgid === "function"
+        ? ["--user", `${process.getuid()}:${process.getgid()}`, "-e", "HOME=/tmp"]
+        : [];
     const runArgs = [
       "run",
       "--rm",
@@ -198,6 +211,7 @@ async function main() {
       `--cpus=${options.cpus}`,
       `--memory=${options.memory}`,
       `--memory-swap=${options.memorySwap}`,
+      ...userFlags,
       "-v",
       `${resultsDir}:/app/results`,
       target.image,

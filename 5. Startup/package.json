@@ -17,6 +17,7 @@
     "bench:bun:quick": "node runner.js --runtime=bun --quick",
     "bench:startup:minimal": "node runner-all.js --scenario=minimal",
     "bench:startup:realistic": "node runner-all.js --scenario=realistic",
+    "bench:startup:realistic-ts": "node runner-all.js --scenario=realistic-ts",
     "benchmark:docker": "node runner-docker.js",
     "benchmark:docker:quick": "node runner-docker.js --quick",
     "benchmark:docker:node": "node runner-docker.js --runtime=node",

@@ -192,6 +192,16 @@ async function main() {
     logSection(`2. SPUŠTĚNÍ KONTEJNERU: ${target.label} (${target.image})`);
 
     const containerName = `benchmark-cpu-${target.key}`;
+    const posixUserArgs =
+      typeof process.getuid === "function" &&
+      typeof process.getgid === "function"
+        ? [
+            "--user",
+            `${process.getuid()}:${process.getgid()}`,
+            "-e",
+            "HOME=/tmp",
+          ]
+        : [];
     const runArgs = [
       "run",
       "--rm",
@@ -200,6 +210,7 @@ async function main() {
       `--cpus=${options.cpus}`,
       `--memory=${options.memory}`,
       `--memory-swap=${options.memorySwap}`,
+      ...posixUserArgs,
       "-v",
       `${resultsDir}:/app/results`,
       target.image,

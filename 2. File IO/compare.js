@@ -51,10 +51,11 @@ function formatNum(val, decimals = 2) {
  * Zkontroluje, zda všechna načtená prostředí běžela se stejnou konfigurací
  * (počet měřených iterací N, warmup iterace a parametry scénářů).
  */
-function validateMethodologyConsistency(loadedRuntimes) {
-  if (loadedRuntimes.length < 2) return;
+function validateMethodologyAndChecksums(loadedRuntimes) {
+  if (loadedRuntimes.length < 2) return { allChecksumsMatch: true };
 
   const warnings = [];
+  const checksumMismatches = [];
   const base = loadedRuntimes[0];
   const baseN = base.data?.benchmarkConfig?.measuredIterations;
   const baseWarmup = base.data?.benchmarkConfig?.warmupIterations;
@@ -84,13 +85,56 @@ function validateMethodologyConsistency(loadedRuntimes) {
 
     const scenarioIds = Object.keys(base.data?.scenarios ?? {});
     for (const scId of scenarioIds) {
-      const baseCfg = JSON.stringify(base.data?.scenarios?.[scId]?.config);
-      const rtCfg = JSON.stringify(rt.data?.scenarios?.[scId]?.config);
+      const baseSc = base.data?.scenarios?.[scId];
+      const rtSc = rt.data?.scenarios?.[scId];
+      if (!baseSc || !rtSc) continue;
+
+      const baseCfg = JSON.stringify(baseSc.config);
+      const rtCfg = JSON.stringify(rtSc.config);
       if (baseCfg && rtCfg && baseCfg !== rtCfg) {
         warnings.push(
           `Odlišná konfigurace scénáře "${scId}" mezi ${base.label} (${baseCfg}) a ${rt.label} (${rtCfg}).`,
         );
       }
+
+      if (
+        baseSc.checksum !== undefined &&
+        rtSc.checksum !== undefined &&
+        baseSc.checksum !== rtSc.checksum
+      ) {
+        checksumMismatches.push(
+          `Neshoda kontrolního součtu (checksum) u scénáře "${scId}": ${base.label}=${baseSc.checksumHex} (${baseSc.checksum}) vs. ${rt.label}=${rtSc.checksumHex} (${rtSc.checksum})!`,
+        );
+      }
+    }
+  }
+
+  const allScenarioIds = Object.keys(base.data?.scenarios ?? {});
+  if (
+    allScenarioIds.some(
+      (id) => base.data?.scenarios?.[id]?.checksum !== undefined,
+    )
+  ) {
+    console.log(
+      "\n  Verifikace deterministických kontrolních součtů (Anti-DCE Checksum):",
+    );
+    for (const scId of allScenarioIds) {
+      const parts = loadedRuntimes
+        .map((rt) => {
+          const sc = rt.data?.scenarios?.[scId];
+          return sc ? `${rt.label}: ${sc.checksumHex ?? "N/A"}` : null;
+        })
+        .filter(Boolean);
+      const allEqual = loadedRuntimes.every(
+        (rt) =>
+          rt.data?.scenarios?.[scId]?.checksum !== undefined &&
+          rt.data?.scenarios?.[scId]?.checksum ===
+            base.data?.scenarios?.[scId]?.checksum,
+      );
+      const status = allEqual ? "✓ SHODNÉ" : "✗ NESHODA";
+      console.log(
+        `    • ${padRight(scId, 24)} -> [${status}] (${parts.join(" | ")})`,
+      );
     }
   }
 
@@ -102,14 +146,25 @@ function validateMethodologyConsistency(loadedRuntimes) {
       console.warn(`    ! ${w}`);
     }
   }
+
+  if (checksumMismatches.length > 0) {
+    for (const m of checksumMismatches) {
+      console.error(`  [CHYBA INTEGRITY CHECKSUMU]: ${m}`);
+    }
+    throw new Error(
+      "Kontrolní součty mezi běhovými prostředími se neshodují!",
+    );
+  }
+
+  return { allChecksumsMatch: checksumMismatches.length === 0 };
 }
 
 /**
  * Vykreslí porovnávací tabulku jednoho scénáře napříč dostupnými běhovými prostředími.
  */
 function printScenarioComparison(scenarioId, scenarioTitle, loadedRuntimes) {
-  const line = "═".repeat(108);
-  const thinLine = "─".repeat(108);
+  const line = "═".repeat(120);
+  const thinLine = "─".repeat(120);
 
   console.log(`\n${line}`);
   console.log(`  SROVNÁNÍ BĚHOVÝCH PROSTŘEDÍ – ${scenarioTitle}`);
@@ -120,6 +175,7 @@ function printScenarioComparison(scenarioId, scenarioTitle, loadedRuntimes) {
     `  ${padRight("Metrika", 26)} | ` +
       `${padRight("Běhové prostředí", 16)} | ` +
       `${padLeft("Medián (p50)", 13)} | ` +
+      `${padLeft("IQR", 9)} | ` +
       `${padLeft("p95", 11)} | ` +
       `${padLeft("Tail (p99)", 11)} | ` +
       `${padLeft("Průměr ± σ", 19)}`,
@@ -219,7 +275,7 @@ function printScenarioComparison(scenarioId, scenarioTitle, loadedRuntimes) {
 
       if (!m) {
         console.log(
-          `  ${metricCell} | ${padRight(rt.label, 16)} | ${padLeft("N/A", 13)} | ${padLeft("N/A", 11)} | ${padLeft("N/A", 11)} | ${padLeft("N/A", 19)}`,
+          `  ${metricCell} | ${padRight(rt.label, 16)} | ${padLeft("N/A", 13)} | ${padLeft("N/A", 9)} | ${padLeft("N/A", 11)} | ${padLeft("N/A", 11)} | ${padLeft("N/A", 19)}`,
         );
         return;
       }
@@ -235,6 +291,7 @@ function printScenarioComparison(scenarioId, scenarioTitle, loadedRuntimes) {
         `  ${metricCell} | ` +
           `${padRight(rtName, 16)} | ` +
           `${padLeft(formatNum(m.p50, 2), 13)} | ` +
+          `${padLeft(formatNum(m.iqr, 2), 9)} | ` +
           `${padLeft(formatNum(m.p95, 2), 11)} | ` +
           `${padLeft(tailValue, 11)} | ` +
           `${padLeft(meanStd, 19)}`,
@@ -277,13 +334,14 @@ async function main() {
   );
 
   for (const rt of loadedRuntimes) {
+    const globalHex = rt.data.globalChecksum?.hex ?? "N/A";
     console.log(
-      `  • ${padRight(rt.label, 10)} : ${rt.version} (N = ${rt.data.benchmarkConfig?.measuredIterations ?? 30}, Warmup = ${rt.data.benchmarkConfig?.warmupIterations ?? 10})`,
+      `  • ${padRight(rt.label, 10)} : ${rt.version} (N = ${rt.data.benchmarkConfig?.measuredIterations ?? 30}, Warmup = ${rt.data.benchmarkConfig?.warmupIterations ?? 10}, Checksum = ${globalHex})`,
     );
   }
   console.log("  (★ označuje nejlepší medián p50 v dané disciplíně)");
 
-  validateMethodologyConsistency(loadedRuntimes);
+  const { allChecksumsMatch } = validateMethodologyAndChecksums(loadedRuntimes);
 
   const scenarioDefs = [
     {
@@ -299,6 +357,7 @@ async function main() {
   const unifiedComparison = {
     category: "02-file-io",
     generatedAt: new Date().toISOString(),
+    allChecksumsVerified: allChecksumsMatch,
     environments: {},
     scenarios: {},
   };
@@ -312,6 +371,8 @@ async function main() {
 
     unifiedComparison.scenarios[sc.id] = {
       title: sc.title,
+      checksumHex:
+        loadedRuntimes[0]?.data?.scenarios?.[sc.id]?.checksumHex ?? null,
       runtimes: {},
     };
 
@@ -319,6 +380,8 @@ async function main() {
       const scData = rt.data?.scenarios?.[sc.id];
       if (scData) {
         unifiedComparison.scenarios[sc.id].runtimes[rt.key] = {
+          checksum: scData.checksum ?? null,
+          checksumHex: scData.checksumHex ?? null,
           p50WriteMs: scData.metrics.writeMs.p50,
           p99WriteMs: scData.metrics.writeMs.p99,
           p50ReadMs: scData.metrics.readMs.p50,
