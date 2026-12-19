@@ -2,13 +2,13 @@
  * Sdílený běhový orchestrátor a logger pro Kategorii 3: CPU-náročné úlohy (03-cpu).
  *
  * Zajišťuje:
- * 1. Zahřívací fázi (Warmup = 50 cyklů) pro stabilizaci JIT kompilátorů (V8 TurboFan / JSC FTL).
- * 2. Reset deterministického stavu před měřenou fází (N = 30 iterací), aby byly kontrolní
- *    součty (checksum) 100% reprodukovatelné a bitově shodné napříč Node.js, Deno a Bun.
- * 3. Eliminaci Observer Effectu: mutace vstupu (prepareIteration) i čtení RSS paměti
+ * 1. Souvislou měřenou smyčku od 1. iterace do `totalIterations` (výchozí 80, cíl steady-state 30)
+ *    jako jednu deterministickou posloupnost bez zahazovaného warmupu, bez meziresetu dat
+ *    a bez umělých stabilizačních pauz (hranice ustáleného stavu se určuje zpětně v EDA).
+ * 2. Eliminaci Observer Effectu: mutace vstupu (`prepareIteration(i)`) i čtení RSS paměti
  *    probíhají striktně mimo měřené časové okno `performance.now()`.
- * 4. Kontrolu platnosti kontrolního součtu (`if (globalChecksum === 0) throw new Error(...)`)
- *    a uložení surových i agregovaných výsledků do `results/cpu_raw_<runtime>.json` a `results/cpu_summary_<runtime>.json`.
+ * 3. Kontrolní součet (`checksum`) pro každou jednotlivou iteraci `i` (shodný pro dané `i`
+ *    napříč Node.js, Deno i Bun i po libovolném oříznutí náběhu v EDA) + globální akumulátor proti DCE.
  */
 
 import path from "node:path";
@@ -49,14 +49,16 @@ export function logInfo(message) {
 }
 
 /**
- * Vypíše průběh iterace (Warmup nebo Měření).
+ * Vypíše průběh jedné zaznamenané iterace.
  */
-export function logCpuIteration(phase, current, total, metrics) {
+export function logCpuIteration(current, total, metrics) {
   const indexStr = `${String(current).padStart(2, " ")}/${String(total).padStart(2, " ")}`;
-  const tag = phase === "WARMUP" ? "WARMUP" : "MĚŘENÍ";
-  const hexChecksum = `0x${(metrics.checksum >>> 0).toString(16).padStart(8, "0")}`;
+  const hexChecksum =
+    metrics.checksumHex ??
+    `0x${(metrics.checksum >>> 0).toString(16).padStart(8, "0")}`;
   console.log(
-    `  [${tag} ${indexStr}] ` +
+    `  [ITERACE ${indexStr}] ` +
+      `t=${metrics.elapsedSinceStartMs.toFixed(0).padStart(6, " ")} ms | ` +
       `Doba: ${metrics.durationMs.toFixed(2).padStart(8, " ")} ms | ` +
       `Výkon: ${metrics.opsPerSec.toFixed(2).padStart(7, " ")} op/s | ` +
       `Checksum: ${hexChecksum} | ` +
@@ -65,12 +67,14 @@ export function logCpuIteration(phase, current, total, metrics) {
 }
 
 /**
- * Vypíše přehlednou souhrnnou tabulku statistik pro daný CPU scénář do konzole.
+ * Vypíše přehlednou souhrnnou tabulku předběžných statistik pro daný CPU scénář do konzole.
  */
 export function logCpuScenarioSummary(scenarioTitle, summary) {
-  const hexChecksum = `0x${(summary.checksum >>> 0).toString(16).padStart(8, "0")}`;
+  const hexChecksum =
+    summary.checksumHex ??
+    `0x${(summary.checksum >>> 0).toString(16).padStart(8, "0")}`;
   console.log(
-    `\n  Souhrnné výsledky – ${scenarioTitle} (N = ${summary.iterations}, Checksum = ${hexChecksum}):`,
+    `\n  Předběžné souhrnné výsledky (souvislý záznam pro EDA) – ${scenarioTitle} (Celkem = ${summary.totalIterations}, Cíl steady-state = ${summary.targetSteadyStateIterations}, Checksum = ${hexChecksum}):`,
   );
   console.log(
     "  ──────────────────────────────────────────────────────────────────────",
@@ -94,60 +98,35 @@ export function logCpuScenarioSummary(scenarioTitle, summary) {
 }
 
 /**
- * Spustí kompletní životní cyklus jednoho CPU scénáře:
- * Setup -> Warmup (50 iterací) -> Reset Seed State -> Měřené iterace (N = 30).
+ * Spustí kompletní životní cyklus jednoho CPU scénáře v jedné souvislé deterministické posloupnosti
+ * od iterace `1` do `totalIterations` bez zahazovaného warmupu a bez stabilizační pauzy.
  */
-export async function executeCpuScenario(scenario, warmupCount, iterationCount) {
+export async function executeCpuScenario(
+  scenario,
+  totalIterations,
+  { targetSteadyStateIterations = 30, trimInitialCount = 0 } = {},
+) {
   logSection(scenario.name);
   logInfo(`Popis: ${scenario.description}`);
   logInfo(
-    `Zahřívací fáze (Warmup): ${warmupCount} cyklů | Měřené iterace: N = ${iterationCount}`,
+    `Metodika (souvislý záznam pro EDA): Celkem iterací = ${totalIterations} (cíl steady-state: N = ${targetSteadyStateIterations})`,
   );
 
   await scenario.setup();
 
-  // 1. Zahřívací fáze (Warmup) – kompilace hot paths v JIT (V8 TurboFan / JSC FTL), výsledky se zahazují
-  const logWarmupStep = Math.max(1, Math.floor(warmupCount / 5));
-  for (let w = 1; w <= warmupCount; w++) {
-    scenario.prepareIteration(w);
-    const rssBeforeBytes = getRssBytes();
-    const t0 = performance.now();
-    const warmupChecksum = await scenario.runIteration(w);
-    const t1 = performance.now();
-    const rssAfterBytes = getRssBytes();
-
-    if (w === 1 || w === warmupCount || w % logWarmupStep === 0) {
-      const warmupMetrics = computeCpuIterationMetrics({
-        iterationIndex: w,
-        durationMs: t1 - t0,
-        checksum: warmupChecksum,
-        rssBeforeBytes,
-        rssAfterBytes,
-      });
-      logCpuIteration("WARMUP", w, warmupCount, warmupMetrics);
-    }
-  }
-
-  // Stabilizační pauza (100 ms) a deterministický reset dat před měřenou fází
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  await scenario.setup();
-
-  console.log(
-    "  ----------------------------------------------------------------------",
-  );
-
-  // 2. Měřená fáze (N nezávislých iterací se 100% deterministickou mutací vstupu)
   const rawResults = [];
   let scenarioChecksum = 0;
+  const scenarioStartPerf = performance.now();
 
-  for (let i = 1; i <= iterationCount; i++) {
-    // Mutace vstupu striktně mimo měřený čas performance.now()
+  for (let i = 1; i <= totalIterations; i++) {
+    // Deterministická mutace vstupu podle indexu `i` striktně mimo měřený čas performance.now()
     scenario.prepareIteration(i);
 
     const rssBeforeBytes = getRssBytes();
     const t0 = performance.now();
     const iterChecksum = await scenario.runIteration(i);
     const t1 = performance.now();
+    const elapsedSinceStartMs = t1 - scenarioStartPerf;
     const rssAfterBytes = getRssBytes();
 
     if (!Number.isInteger(iterChecksum) || iterChecksum === 0) {
@@ -163,6 +142,7 @@ export async function executeCpuScenario(scenario, warmupCount, iterationCount) 
 
     const metrics = computeCpuIterationMetrics({
       iterationIndex: i,
+      elapsedSinceStartMs,
       durationMs: t1 - t0,
       checksum: iterChecksum,
       rssBeforeBytes,
@@ -170,19 +150,20 @@ export async function executeCpuScenario(scenario, warmupCount, iterationCount) 
     });
 
     rawResults.push(metrics);
-    logCpuIteration("RUN", i, iterationCount, metrics);
+    logCpuIteration(i, totalIterations, metrics);
   }
 
   if (scenarioChecksum === 0) {
-    throw new Error(`Invalid checksum: výsledný kontrolní součet scénáře ${scenario.id} je 0.`);
+    throw new Error(
+      `Invalid checksum: výsledný kontrolní součet scénáře ${scenario.id} je 0.`,
+    );
   }
 
-  const summary = buildCpuScenarioSummary(
-    scenario,
-    rawResults,
-    warmupCount,
+  const summary = buildCpuScenarioSummary(scenario, rawResults, {
+    targetSteadyStateIterations,
+    trimInitialCount,
     scenarioChecksum,
-  );
+  });
   logCpuScenarioSummary(scenario.name, summary);
 
   return {
@@ -190,17 +171,16 @@ export async function executeCpuScenario(scenario, warmupCount, iterationCount) 
     raw: {
       scenarioId: scenario.id,
       name: scenario.name,
+      warmupStrategy: "continuous-recorded-for-eda",
+      stabilizationPauseRemoved: true,
       config: scenario.config,
-      warmupIterations: warmupCount,
-      measuredIterations: iterationCount,
+      totalIterations,
+      targetSteadyStateIterations,
       checksum: scenarioChecksum,
       checksumHex: `0x${(scenarioChecksum >>> 0).toString(16).padStart(8, "0")}`,
       iterations: rawResults,
     },
-    summary: {
-      ...summary,
-      checksumHex: `0x${(scenarioChecksum >>> 0).toString(16).padStart(8, "0")}`,
-    },
+    summary,
   };
 }
 
@@ -214,6 +194,14 @@ export async function runCpuBenchmarkSuite({
   const environment = getEnvironmentMetadata();
   const resultsDir = path.resolve(projectRoot, config.resultsDir);
 
+  const totalIterations =
+    config.benchmark.totalIterations ??
+    config.benchmark.measuredIterations ??
+    80;
+  const targetSteadyStateIterations =
+    config.benchmark.targetSteadyStateIterations ?? 30;
+  const trimInitialCount = config.benchmark.trimInitialCount ?? 0;
+
   logSection(
     `BENCHMARK KATEGORIE 3: CPU-NÁROČNÉ ÚLOHY (${environment.runtime.toUpperCase()} ${environment.version})`,
   );
@@ -221,7 +209,7 @@ export async function runCpuBenchmarkSuite({
     `Platforma: ${environment.platform} (${environment.arch}) | CPU: ${environment.cpuModel} (${environment.cpuCores} jader) | RAM: ${environment.totalMemoryMB} MB`,
   );
   logInfo(
-    `Konfigurace: Warmup = ${config.benchmark.warmupIterations}, Iterace N = ${config.benchmark.measuredIterations}`,
+    `Konfigurace (souvislé měření pro EDA): Celkem iterací = ${totalIterations}, Cíl steady-state = ${targetSteadyStateIterations}`,
   );
 
   resetBlackholeChecksum(0x20260301);
@@ -247,17 +235,16 @@ export async function runCpuBenchmarkSuite({
     const scenario = scenarios[sIdx];
     const { raw, summary, scenarioChecksum } = await executeCpuScenario(
       scenario,
-      config.benchmark.warmupIterations,
-      config.benchmark.measuredIterations,
+      totalIterations,
+      {
+        targetSteadyStateIterations,
+        trimInitialCount,
+      },
     );
 
     allRawScenarios[scenario.id] = raw;
     allSummaryScenarios[scenario.id] = summary;
     globalChecksum = (Math.imul(globalChecksum, 31) + scenarioChecksum) | 0;
-
-    if (sIdx < scenarios.length - 1) {
-      await new Promise((resolve) => setTimeout(resolve, 200));
-    }
   }
 
   const blackholeState = getBlackholeChecksum();
@@ -271,11 +258,21 @@ export async function runCpuBenchmarkSuite({
     blackholeAccumulator: blackholeState,
   };
 
+  const benchmarkConfigExport = {
+    warmupStrategy: "continuous-recorded-for-eda",
+    totalIterations,
+    measuredIterations: totalIterations,
+    targetSteadyStateIterations,
+    trimInitialCount,
+    stabilizationPauseRemoved: true,
+    preliminarySummary: true,
+  };
+
   const { savedRawPath, savedSummaryPath } = await exportBenchmarkResults({
     resultsDir,
     category: config.category,
     environment,
-    benchmarkConfig: config.benchmark,
+    benchmarkConfig: benchmarkConfigExport,
     globalChecksum: globalChecksumMeta,
     allRawScenarios,
     allSummaryScenarios,
@@ -287,9 +284,9 @@ export async function runCpuBenchmarkSuite({
     `Globální kontrolní součet (Checksum): ${globalChecksumMeta.hex} (${globalChecksumMeta.value})`,
   );
   logInfo(
-    `Surová data (N = ${config.benchmark.measuredIterations}) uložena do: ${savedRawPath}`,
+    `Surová data všech ${totalIterations} iterací uložena do: ${savedRawPath}`,
   );
   logInfo(
-    `Agregované statistiky (p50, IQR, p95, p99, Ø, σ) uloženy do: ${savedSummaryPath}`,
+    `Předběžné agregované statistiky (p50, IQR, p95, p99, Ø, σ) uloženy do: ${savedSummaryPath}`,
   );
 }

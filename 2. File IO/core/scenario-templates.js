@@ -30,6 +30,7 @@ export function createLargeFileScenarioTemplate({
   chunkSizeBytes = 64 * 1024,
   fileName = "large_test_100mb.bin",
   subDir = `large_file_${detectRuntime()}`,
+  cleanupCooldownMs = 20,
   description,
   streamWriteFile,
   streamReadFile,
@@ -52,6 +53,7 @@ export function createLargeFileScenarioTemplate({
       totalSizeMB: round(totalSizeMB, 2),
       chunkSizeBytes,
       fileCount: 1,
+      cleanupCooldownMs,
     },
 
     async setup() {
@@ -59,9 +61,8 @@ export function createLargeFileScenarioTemplate({
       await ensureCleanDir(scenarioDir);
     },
 
-    async runIteration(iterationIndex) {
+    async runIteration(iterationIndex, scenarioStartPerf = 0) {
       // Deterministická mutace prvního bajtu bufferu podle iterationIndex mimo měřený čas
-      // (nezávislá na počtu předchozích warmup cyklů -> 100% reprodukovatelný checksum)
       chunkBuffer[0] = (baseFirstByte + iterationIndex) & 0xff;
 
       const rssBeforeBytes = getRssBytes();
@@ -84,6 +85,10 @@ export function createLargeFileScenarioTemplate({
         readBuffer,
       );
       const readEnd = performance.now();
+      const elapsedSinceStartMs =
+        scenarioStartPerf > 0
+          ? readEnd - scenarioStartPerf
+          : readEnd - writeStart;
       const rssAfterBytes = getRssBytes();
 
       const bytesRead =
@@ -99,12 +104,15 @@ export function createLargeFileScenarioTemplate({
         );
       }
 
-      // Úklid po iteraci a Cooldown fáze (20 ms) striktně mimo měřený čas operace
+      // Úklid po iteraci a zachovaná klidová prodleva (cleanupCooldownMs = 20 ms) striktně mimo měřený čas operace
       await removeSafe(filePath);
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      if (cleanupCooldownMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, cleanupCooldownMs));
+      }
 
       return computeIterationMetrics({
         iterationIndex,
+        elapsedSinceStartMs,
         bytesProcessed: totalSizeBytes,
         fileCount: 1,
         writeMs: writeEnd - writeStart,
@@ -132,6 +140,7 @@ export function createSmallFilesScenarioTemplate({
   fileCount = 1000,
   fileSizeBytes = 4096,
   subDir = "small_files",
+  cleanupCooldownMs = 50,
   description,
   writeSingleFile,
   readSingleFile,
@@ -157,6 +166,7 @@ export function createSmallFilesScenarioTemplate({
       fileSizeBytes,
       totalSizeBytes,
       totalSizeMB: round(totalSizeMB, 2),
+      cleanupCooldownMs,
     },
 
     async setup() {
@@ -164,7 +174,7 @@ export function createSmallFilesScenarioTemplate({
       await ensureCleanDir(scenarioDir);
     },
 
-    async runIteration(iterationIndex) {
+    async runIteration(iterationIndex, scenarioStartPerf = 0) {
       // Příprava složky před měřením (bez duplicitního mazání – složka byla smazána na konci předchozí iterace)
       await ensureDir(scenarioDir);
 
@@ -197,6 +207,10 @@ export function createSmallFilesScenarioTemplate({
         ),
       );
       const readEnd = performance.now();
+      const elapsedSinceStartMs =
+        scenarioStartPerf > 0
+          ? readEnd - scenarioStartPerf
+          : readEnd - writeStart;
       if (checksum === 0) checksum = 1;
       consumeBlackhole(checksum);
       const rssAfterBytes = getRssBytes();
@@ -207,12 +221,15 @@ export function createSmallFilesScenarioTemplate({
         );
       }
 
-      // Úklid všech 1 000 souborů a Cooldown fáze (50 ms) striktně mimo měřený čas operace
+      // Úklid všech 1 000 souborů a zachovaná klidová prodleva (cleanupCooldownMs = 50 ms) striktně mimo měřený čas operace
       await removeSafe(scenarioDir);
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      if (cleanupCooldownMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, cleanupCooldownMs));
+      }
 
       return computeIterationMetrics({
         iterationIndex,
+        elapsedSinceStartMs,
         bytesProcessed: totalSizeBytes,
         fileCount,
         writeMs: writeEnd - writeStart,

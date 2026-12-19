@@ -26,11 +26,10 @@ Všechny tři servery využívají **výhradně nativní HTTP rozhraní** bez ja
 
 ---
 
-## Metodika měření (Prevence Observer Effectu)
+## Metodika měření (Souvislý záznam pro EDA a prevence Observer Effectu)
 
-- **Oddělení procesů:** Testovaný HTTP server běží v samostatném OS podprocesu a zátěžový klient (`autocannon` / `wrk` / vícevláknový `core/http-load-client.js`) běží v odděleném procesu.
-- **Zahřívací fáze (Warmup):** 10 sekund souvislé zátěže (50 souběžných spojení) před započetím měření každého endpointu – výsledky se zahazují.
-- **Měřené iterace:** $N = 10$ samostatných měřených běhů o délce **30 sekund** při **50 souběžných spojeních** (konfigurovatelné v `config.json`).
+- **Oddělení procesů:** Testovaný HTTP server běží v samostatném OS podprocesu a zátěžový klient (`core/http-load-client.js`) běží v odděleném procesu.
+- **Souvislý záznam od 1. sekundy (bez slepého warmupu):** Místo zahazování zahřívací fáze běží každý z $N = 10$ samostatných běhů po dobu **45 sekund** (cíl ustáleného stavu: **30 sekund** v EDA) při **50 souběžných spojeních**, přičemž klient zaznamenává časovou řadu po **1sekundových intervalech** (`timeSeries`).
 - **Sběr RSS paměti bez zkreslení latence:** Spotřeba fyzické paměti RSS se snímá přes interní koncový bod `/metrics` těsně **před** a **po** každém zátěžovém běhu – během samotného měření latencí se neprovádějí žádná telemetrická systémová volání.
 
 ---
@@ -38,10 +37,10 @@ Všechny tři servery využívají **výhradně nativní HTTP rozhraní** bez ja
 ## Rychlé spuštění
 
 ```bash
-# Plný běh všech 3 prostředí (10s warmup + 10 × 30s měření pro každý endpoint)
+# Plný běh všech 3 prostředí (10 × 45s souvislých běhů s 1s časovou řadou pro každý endpoint)
 npm start
 
-# Rychlý ověřovací běh všech 3 prostředí (1s warmup + 3 × 2s měření)
+# Rychlý ověřovací běh všech 3 prostředí (3 × 5s běhy s 1s časovou řadou)
 npm run bench:all:quick
 
 # Samostatné spuštění pro Node.js / Deno / Bun

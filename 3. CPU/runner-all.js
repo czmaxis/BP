@@ -11,7 +11,7 @@
  *    mezi všemi třemi prostředími, vykreslí srovnávací tabulku a uloží results/cpu_comparison.json.
  *
  * Podporuje předání parametrů:
- *   --warmup=N --iterations=N --scenario=crypto|json|matrix --quick
+ *   --iterations=N --total-iterations=N --trim-initial=K --scenario=crypto|json|matrix --quick
  */
 
 import os from "node:os";
@@ -54,11 +54,13 @@ async function main() {
   let passthroughArgs = process.argv.slice(2);
   if (passthroughArgs.includes("--quick")) {
     passthroughArgs = passthroughArgs.filter((a) => a !== "--quick");
-    if (!passthroughArgs.some((a) => a.startsWith("--warmup="))) {
-      passthroughArgs.push("--warmup=5");
-    }
-    if (!passthroughArgs.some((a) => a.startsWith("--iterations="))) {
-      passthroughArgs.push("--iterations=5");
+    if (
+      !passthroughArgs.some(
+        (a) =>
+          a.startsWith("--iterations=") || a.startsWith("--total-iterations="),
+      )
+    ) {
+      passthroughArgs.push("--iterations=6");
     }
   }
 

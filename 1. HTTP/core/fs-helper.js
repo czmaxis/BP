@@ -57,8 +57,9 @@ export async function ensureDir(dirPath) {
 
 /**
  * Načte konfiguraci z config.json a aplikuje případné CLI přepínače
- * (--quick, --iterations=N, --duration=S, --warmup-duration=S, --connections=C,
- *  --port=P, --endpoint=plaintext|json|echo, --load-tool=auto|autocannon|wrk|builtin).
+ * (--quick, --runs=N, --iterations=N, --duration=S, --sample-interval=S,
+ *  --trim-initial=S, --connections=C, --port=P, --endpoint=plaintext|json|echo,
+ *  --load-tool=auto|autocannon|wrk|builtin).
  *
  * @param {string} [projectRoot=process.cwd()] Kořenový adresář projektu
  */
@@ -79,26 +80,27 @@ export async function loadConfig(projectRoot = process.cwd()) {
   const cliArgs = getCliArgs();
 
   if (cliArgs.includes("--quick")) {
-    if (!cliArgs.some((a) => a.startsWith("--warmup-duration="))) {
-      config.http.warmupDurationSec = 1;
-    }
     if (!cliArgs.some((a) => a.startsWith("--duration="))) {
-      config.http.durationSec = 2;
+      config.http.durationSeconds = 5;
     }
-    if (!cliArgs.some((a) => a.startsWith("--iterations="))) {
-      config.http.measuredIterations = 3;
+    if (
+      !cliArgs.some(
+        (a) => a.startsWith("--runs=") || a.startsWith("--iterations="),
+      )
+    ) {
+      config.http.runs = 3;
     }
   }
 
   for (const arg of cliArgs) {
-    if (arg.startsWith("--iterations=")) {
+    if (arg.startsWith("--runs=") || arg.startsWith("--iterations=")) {
       const parsed = Number.parseInt(arg.split("=")[1], 10);
       if (!Number.isInteger(parsed) || parsed < 1) {
         throw new Error(
-          `Neplatná hodnota parametru ${arg}. Počet měřených iterací musí být celé číslo >= 1.`,
+          `Neplatná hodnota parametru ${arg}. Počet běhů musí být celé číslo >= 1.`,
         );
       }
-      config.http.measuredIterations = parsed;
+      config.http.runs = parsed;
     } else if (arg.startsWith("--duration=")) {
       const parsed = Number.parseFloat(arg.split("=")[1]);
       if (Number.isNaN(parsed) || parsed <= 0) {
@@ -106,15 +108,23 @@ export async function loadConfig(projectRoot = process.cwd()) {
           `Neplatná hodnota parametru ${arg}. Doba trvání běhu musí být kladné číslo v sekundách.`,
         );
       }
-      config.http.durationSec = parsed;
-    } else if (arg.startsWith("--warmup-duration=")) {
+      config.http.durationSeconds = parsed;
+    } else if (arg.startsWith("--sample-interval=")) {
       const parsed = Number.parseFloat(arg.split("=")[1]);
-      if (Number.isNaN(parsed) || parsed < 0) {
+      if (Number.isNaN(parsed) || parsed <= 0) {
         throw new Error(
-          `Neplatná hodnota parametru ${arg}. Doba warmupu musí být nezáporné číslo v sekundách.`,
+          `Neplatná hodnota parametru ${arg}. Interval vzorkování musí být kladné číslo v sekundách.`,
         );
       }
-      config.http.warmupDurationSec = parsed;
+      config.http.sampleIntervalSeconds = parsed;
+    } else if (arg.startsWith("--trim-initial=")) {
+      const parsed = Number.parseInt(arg.split("=")[1], 10);
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        throw new Error(
+          `Neplatná hodnota parametru ${arg}. Počet oříznutých úvodních sekund musí být celé číslo >= 0.`,
+        );
+      }
+      config.http.trimInitialCount = parsed;
     } else if (arg.startsWith("--connections=")) {
       const parsed = Number.parseInt(arg.split("=")[1], 10);
       if (!Number.isInteger(parsed) || parsed < 1) {
@@ -123,7 +133,6 @@ export async function loadConfig(projectRoot = process.cwd()) {
         );
       }
       config.http.connections = parsed;
-      config.http.warmupConnections = parsed;
     } else if (arg.startsWith("--port=")) {
       const parsed = Number.parseInt(arg.split("=")[1], 10);
       if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {

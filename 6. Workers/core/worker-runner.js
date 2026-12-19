@@ -2,11 +2,11 @@
  * Sdílený běhový orchestrátor a logger pro Kategorii 6: Paralelní zpracování (06-workers).
  *
  * Zajišťuje:
- * 1. Zahřívací fázi (Warmup = 10 cyklů) pro každou variantu a runtime.
- * 2. Měřenou fázi (N = 30 nezávislých iterací) s měřením `performance.now()` a RSS paměti
- *    výhradně na hranicích iterací.
- * 3. Kontrolu platnosti kontrolního součtu (`checksum`), včetně ověření, že Varianta B
- *    (Structured Clone) a Varianta C (SharedArrayBuffer) produkují bitově shodný výsledek.
+ * 1. Souvislou měřenou smyčku od 1. iterace do `totalIterations` (výchozí 45, cíl steady-state 30)
+ *    bez zahazovaného warmupu a bez umělých stabilizačních pauz (hranice ustáleného stavu se určuje v EDA).
+ * 2. Měření `performance.now()` a RSS paměti výhradně na hranicích iterací.
+ * 3. Kontrolu platnosti per-iteration i globálního kontrolního součtu (`checksum`), včetně ověření,
+ *    že Varianta B (Structured Clone) a Varianta C (SharedArrayBuffer) produkují bitově shodný výsledek.
  * 4. Export do `results/workers_raw_<runtime>.json` a `results/workers_summary_<runtime>.json`.
  */
 
@@ -44,19 +44,21 @@ export function logInfo(message) {
 }
 
 /**
- * Vypíše průběh iterace Worker benchmarku.
+ * Vypíše průběh jedné zaznamenané iterace Worker benchmarku.
  */
-export function logWorkerIteration(phase, current, total, metrics) {
+export function logWorkerIteration(current, total, metrics) {
   const indexStr = `${String(current).padStart(2, " ")}/${String(total).padStart(2, " ")}`;
-  const tag = phase === "WARMUP" ? "WARMUP" : "MĚŘENÍ";
-  const hexChecksum = `0x${(metrics.checksum >>> 0).toString(16).padStart(8, "0")}`;
+  const hexChecksum =
+    metrics.checksumHex ??
+    `0x${(metrics.checksum >>> 0).toString(16).padStart(8, "0")}`;
   const mbpsPart =
     metrics.bytesProcessed > 0
       ? ` | Tok: ${metrics.throughputMBps.toFixed(1).padStart(7, " ")} MB/s`
       : "";
 
   console.log(
-    `  [${tag} ${indexStr}] ` +
+    `  [ITERACE ${indexStr}] ` +
+      `t=${metrics.elapsedSinceStartMs.toFixed(0).padStart(6, " ")} ms | ` +
       `Doba: ${metrics.durationMs.toFixed(2).padStart(7, " ")} ms | ` +
       `Výkon: ${metrics.opsPerSec.toFixed(2).padStart(7, " ")} op/s` +
       `${mbpsPart} | ` +
@@ -66,12 +68,14 @@ export function logWorkerIteration(phase, current, total, metrics) {
 }
 
 /**
- * Vypíše přehlednou souhrnnou tabulku statistik pro daný Worker scénář.
+ * Vypíše přehlednou souhrnnou tabulku předběžných statistik pro daný Worker scénář.
  */
 export function logWorkerScenarioSummary(scenarioTitle, summary) {
-  const hexChecksum = `0x${(summary.checksum >>> 0).toString(16).padStart(8, "0")}`;
+  const hexChecksum =
+    summary.checksumHex ??
+    `0x${(summary.checksum >>> 0).toString(16).padStart(8, "0")}`;
   console.log(
-    `\n  Souhrnné výsledky – ${scenarioTitle} (N = ${summary.iterations}, Checksum = ${hexChecksum}):`,
+    `\n  Předběžné souhrnné výsledky (souvislý záznam pro EDA) – ${scenarioTitle} (Celkem = ${summary.totalIterations}, Cíl steady-state = ${summary.targetSteadyStateIterations}, Checksum = ${hexChecksum}):`,
   );
   console.log(
     "  ──────────────────────────────────────────────────────────────────────",
@@ -100,57 +104,29 @@ export function logWorkerScenarioSummary(scenarioTitle, summary) {
 }
 
 /**
- * Spustí životní cyklus jednoho Worker scénáře (Setup -> Warmup -> Měřené iterace -> Cleanup).
+ * Spustí životní cyklus jednoho Worker scénáře v jedné souvislé smyčce od 1. iterace
+ * bez zahazovaného warmupu a bez umělé stabilizační pauzy.
  */
 export async function executeWorkerScenario(
   scenario,
-  warmupCount,
-  iterationCount,
+  totalIterations,
   workerCount,
+  { targetSteadyStateIterations = 30, trimInitialCount = 0 } = {},
 ) {
   logSection(scenario.name);
   logInfo(`Popis: ${scenario.description}`);
   logInfo(
-    `Zahřívací fáze (Warmup): ${warmupCount} cyklů | Měřené iterace: N = ${iterationCount} | Vlákna: W = ${workerCount}`,
+    `Metodika (souvislý záznam pro EDA): Celkem iterací = ${totalIterations} (cíl steady-state: N = ${targetSteadyStateIterations}) | Vlákna: W = ${workerCount}`,
   );
 
   await scenario.setup();
 
   try {
-    // 1. Zahřívací fáze (Warmup) – výsledky se zahazují
-    for (let w = 1; w <= warmupCount; w++) {
-      scenario.prepareIteration(w);
-      const rssBeforeBytes = getRssBytes();
-      const t0 = performance.now();
-      const res = await scenario.runIteration(w);
-      const t1 = performance.now();
-      const rssAfterBytes = getRssBytes();
-
-      const warmupMetrics = computeWorkerIterationMetrics({
-        iterationIndex: w,
-        durationMs: t1 - t0,
-        workerCount,
-        bytesProcessed: res.bytesProcessed,
-        checksum: res.checksum,
-        rssBeforeBytes,
-        rssAfterBytes,
-      });
-      logWorkerIteration("WARMUP", w, warmupCount, warmupMetrics);
-    }
-
-    if (warmupCount > 0) {
-      await new Promise((resolve) => setTimeout(resolve, 150));
-    }
-
-    console.log(
-      "  ----------------------------------------------------------------------",
-    );
-
-    // 2. Měřená fáze (N nezávislých iterací)
     const rawResults = [];
     let scenarioChecksum = 0;
+    const scenarioStartPerf = performance.now();
 
-    for (let i = 1; i <= iterationCount; i++) {
+    for (let i = 1; i <= totalIterations; i++) {
       // Mutace vstupu striktně mimo měřený čas performance.now()
       scenario.prepareIteration(i);
 
@@ -158,6 +134,7 @@ export async function executeWorkerScenario(
       const t0 = performance.now();
       const res = await scenario.runIteration(i);
       const t1 = performance.now();
+      const elapsedSinceStartMs = t1 - scenarioStartPerf;
       const rssAfterBytes = getRssBytes();
 
       if (!Number.isInteger(res.checksum) || res.checksum === 0) {
@@ -173,6 +150,7 @@ export async function executeWorkerScenario(
 
       const metrics = computeWorkerIterationMetrics({
         iterationIndex: i,
+        elapsedSinceStartMs,
         durationMs: t1 - t0,
         workerCount,
         bytesProcessed: res.bytesProcessed,
@@ -182,15 +160,14 @@ export async function executeWorkerScenario(
       });
 
       rawResults.push(metrics);
-      logWorkerIteration("RUN", i, iterationCount, metrics);
+      logWorkerIteration(i, totalIterations, metrics);
     }
 
-    const summary = buildWorkerScenarioSummary(
-      scenario,
-      rawResults,
-      warmupCount,
+    const summary = buildWorkerScenarioSummary(scenario, rawResults, {
+      targetSteadyStateIterations,
+      trimInitialCount,
       scenarioChecksum,
-    );
+    });
     logWorkerScenarioSummary(scenario.name, summary);
 
     return {
@@ -198,17 +175,16 @@ export async function executeWorkerScenario(
       raw: {
         scenarioId: scenario.id,
         name: scenario.name,
+        warmupStrategy: "continuous-recorded-for-eda",
+        stabilizationPauseRemoved: true,
         config: scenario.config,
-        warmupIterations: warmupCount,
-        measuredIterations: iterationCount,
+        totalIterations,
+        targetSteadyStateIterations,
         checksum: scenarioChecksum,
         checksumHex: `0x${(scenarioChecksum >>> 0).toString(16).padStart(8, "0")}`,
         iterations: rawResults,
       },
-      summary: {
-        ...summary,
-        checksumHex: `0x${(scenarioChecksum >>> 0).toString(16).padStart(8, "0")}`,
-      },
+      summary,
     };
   } finally {
     await scenario.cleanup();
@@ -228,6 +204,14 @@ export async function runWorkersBenchmarkSuite({
   const resultsDir = path.resolve(projectRoot, config.resultsDir);
   const workerCount = config.benchmark.workerCount ?? 4;
 
+  const totalIterations =
+    config.benchmark.totalIterations ??
+    config.benchmark.measuredIterations ??
+    45;
+  const targetSteadyStateIterations =
+    config.benchmark.targetSteadyStateIterations ?? 30;
+  const trimInitialCount = config.benchmark.trimInitialCount ?? 0;
+
   logSection(
     `BENCHMARK KATEGORIE 6: PARALELNÍ ZPRACOVÁNÍ (${environment.runtime.toUpperCase()} ${environment.version})`,
   );
@@ -235,7 +219,7 @@ export async function runWorkersBenchmarkSuite({
     `Platforma: ${environment.platform} (${environment.arch}) | CPU: ${environment.cpuModel} (${environment.cpuCores} jader) | RAM: ${environment.totalMemoryMB} MB`,
   );
   logInfo(
-    `Worker API: ${driverLabel} | Vlákna: W = ${workerCount} | Warmup = ${config.benchmark.warmupIterations}, Iterace N = ${config.benchmark.measuredIterations}`,
+    `Worker API: ${driverLabel} | Vlákna: W = ${workerCount} | Souvislé měření pro EDA: Celkem = ${totalIterations}, Cíl steady-state = ${targetSteadyStateIterations}`,
   );
 
   resetBlackholeChecksum(0x20260601);
@@ -281,18 +265,17 @@ export async function runWorkersBenchmarkSuite({
     const scenario = scenarios[sIdx];
     const { raw, summary, scenarioChecksum } = await executeWorkerScenario(
       scenario,
-      config.benchmark.warmupIterations,
-      config.benchmark.measuredIterations,
+      totalIterations,
       workerCount,
+      {
+        targetSteadyStateIterations,
+        trimInitialCount,
+      },
     );
 
     allRawScenarios[scenario.id] = raw;
     allSummaryScenarios[scenario.id] = summary;
     globalChecksum = (Math.imul(globalChecksum, 31) + scenarioChecksum) | 0;
-
-    if (sIdx < scenarios.length - 1) {
-      await new Promise((resolve) => setTimeout(resolve, 200));
-    }
   }
 
   // Ověření, že Varianta B (Structured Clone) a Varianta C (SharedArrayBuffer) vrátily shodný checksum
@@ -320,15 +303,23 @@ export async function runWorkersBenchmarkSuite({
     blackholeAccumulator: blackholeState,
   };
 
+  const benchmarkConfigExport = {
+    warmupStrategy: "continuous-recorded-for-eda",
+    totalIterations,
+    measuredIterations: totalIterations,
+    targetSteadyStateIterations,
+    trimInitialCount,
+    stabilizationPauseRemoved: true,
+    preliminarySummary: true,
+    workerCount,
+    driver: driverLabel,
+  };
+
   const { savedRawPath, savedSummaryPath } = await exportBenchmarkResults({
     resultsDir,
     category: config.category,
     environment,
-    benchmarkConfig: {
-      ...config.benchmark,
-      workerCount,
-      driver: driverLabel,
-    },
+    benchmarkConfig: benchmarkConfigExport,
     globalChecksum: globalChecksumMeta,
     allRawScenarios,
     allSummaryScenarios,
@@ -340,9 +331,9 @@ export async function runWorkersBenchmarkSuite({
     `Globální kontrolní součet (Checksum): ${globalChecksumMeta.hex} (${globalChecksumMeta.value})`,
   );
   logInfo(
-    `Surová data (N = ${config.benchmark.measuredIterations}) uložena do: ${savedRawPath}`,
+    `Surová data všech ${totalIterations} iterací uložena do: ${savedRawPath}`,
   );
   logInfo(
-    `Agregované statistiky (p50, IQR, p95, p99, Ø, σ) uloženy do: ${savedSummaryPath}`,
+    `Předběžné agregované statistiky (p50, IQR, p95, p99, Ø, σ) uloženy do: ${savedSummaryPath}`,
   );
 }

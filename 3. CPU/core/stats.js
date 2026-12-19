@@ -210,6 +210,7 @@ export function calculateStats(
  */
 export function computeCpuIterationMetrics({
   iterationIndex,
+  elapsedSinceStartMs = 0,
   durationMs,
   checksum,
   rssBeforeBytes,
@@ -221,9 +222,11 @@ export function computeCpuIterationMetrics({
 
   return {
     iteration: iterationIndex,
+    elapsedSinceStartMs: round(elapsedSinceStartMs, 3),
     durationMs: cleanDurationMs,
     opsPerSec: round(1 / durationSec, 3),
     checksum,
+    checksumHex: `0x${(checksum >>> 0).toString(16).padStart(8, "0")}`,
     rssBeforeBytes,
     rssAfterBytes,
     rssPeakBytes,
@@ -235,14 +238,25 @@ export function computeCpuIterationMetrics({
 }
 
 /**
- * Sestaví souhrnné statistiky z N měřených iterací pro daný CPU scénář.
+ * Sestaví předběžné souhrnné statistiky ze souvislého záznamu iterací pro daný CPU scénář.
+ * Zachovává harmonický průměr pro rychlostní metriku `opsPerSec`.
  */
 export function buildCpuScenarioSummary(
   scenario,
   rawIterations,
-  warmupIterations,
-  scenarioChecksum,
+  {
+    targetSteadyStateIterations = 30,
+    trimInitialCount = 0,
+    scenarioChecksum = 0,
+  } = {},
 ) {
+  const effectiveTrim =
+    trimInitialCount > 0 && trimInitialCount < rawIterations.length
+      ? trimInitialCount
+      : 0;
+  const evaluatedSlice =
+    effectiveTrim > 0 ? rawIterations.slice(effectiveTrim) : rawIterations;
+
   const metricDefs = [
     { key: "durationMs", lowerIsBetter: true, useHarmonicMean: false },
     { key: "opsPerSec", lowerIsBetter: false, useHarmonicMean: true },
@@ -264,7 +278,7 @@ export function buildCpuScenarioSummary(
     useHarmonicMean,
     isDifferential = false,
   } of metricDefs) {
-    const values = rawIterations.map((item) => Number(item[key]));
+    const values = evaluatedSlice.map((item) => Number(item[key]));
     metricsSummary[key] = calculateStats(values, 3, {
       lowerIsBetter,
       useHarmonicMean,
@@ -276,10 +290,21 @@ export function buildCpuScenarioSummary(
     scenarioId: scenario.id,
     name: scenario.name,
     description: scenario.description,
+    warmupStrategy: "continuous-recorded-for-eda",
+    stabilizationPauseRemoved: true,
+    preliminarySummary: true,
+    totalIterations: rawIterations.length,
+    targetSteadyStateIterations,
+    trimInitialCount: effectiveTrim,
+    evaluatedIterations: evaluatedSlice.length,
+    iterations: evaluatedSlice.length,
+    summaryNote:
+      effectiveTrim > 0
+        ? `Předběžné statistiky po oříznutí úvodních ${effectiveTrim} iterací. Finální oříznutí zahřívací fáze probíhá v EDA nad cpu_raw_<runtime>.json.`
+        : "Předběžné statistiky nad kompletním nezkráceným záznamem (trimInitialCount = 0). Finální oříznutí zahřívací fáze probíhá až v EDA nad cpu_raw_<runtime>.json.",
     config: scenario.config,
-    warmupIterations,
-    iterations: rawIterations.length,
     checksum: scenarioChecksum,
+    checksumHex: `0x${(scenarioChecksum >>> 0).toString(16).padStart(8, "0")}`,
     metrics: metricsSummary,
   };
 }

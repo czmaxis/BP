@@ -12,7 +12,7 @@
  *    a uloží results/workers_comparison.json.
  *
  * Podporuje předání parametrů:
- *   --warmup=N --iterations=N --workers=W --scenario=spawn|message|shared --quick
+ *   --iterations=N --total-iterations=N --trim-initial=K --workers=W --scenario=spawn|message|shared --quick
  */
 
 import os from "node:os";
@@ -55,11 +55,13 @@ async function main() {
   let passthroughArgs = process.argv.slice(2);
   if (passthroughArgs.includes("--quick")) {
     passthroughArgs = passthroughArgs.filter((a) => a !== "--quick");
-    if (!passthroughArgs.some((a) => a.startsWith("--warmup="))) {
-      passthroughArgs.push("--warmup=2");
-    }
-    if (!passthroughArgs.some((a) => a.startsWith("--iterations="))) {
-      passthroughArgs.push("--iterations=5");
+    if (
+      !passthroughArgs.some(
+        (a) =>
+          a.startsWith("--iterations=") || a.startsWith("--total-iterations="),
+      )
+    ) {
+      passthroughArgs.push("--iterations=6");
     }
   }
 

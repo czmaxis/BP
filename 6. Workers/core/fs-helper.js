@@ -25,7 +25,7 @@ export async function fileExists(filePath) {
 
 /**
  * Načte konfiguraci z config.json a aplikuje případné CLI přepínače
- * (--quick, --warmup=N, --iterations=N, --workers=W, --scenario=spawn|message|shared).
+ * (--quick, --iterations=N, --total-iterations=N, --trim-initial=K, --workers=W, --scenario=spawn|message|shared).
  *
  * @param {string} [projectRoot=process.cwd()] Kořenový adresář projektu
  */
@@ -46,31 +46,36 @@ export async function loadConfig(projectRoot = process.cwd()) {
   const cliArgs = getCliArgs();
 
   if (cliArgs.includes("--quick")) {
-    if (!cliArgs.some((a) => a.startsWith("--warmup="))) {
-      config.benchmark.warmupIterations = 2;
-    }
-    if (!cliArgs.some((a) => a.startsWith("--iterations="))) {
-      config.benchmark.measuredIterations = 5;
+    if (
+      !cliArgs.some(
+        (a) =>
+          a.startsWith("--iterations=") || a.startsWith("--total-iterations="),
+      )
+    ) {
+      config.benchmark.totalIterations = 6;
     }
   }
 
   for (const arg of cliArgs) {
-    if (arg.startsWith("--warmup=")) {
-      const parsed = Number.parseInt(arg.split("=")[1], 10);
-      if (!Number.isInteger(parsed) || parsed < 0) {
-        throw new Error(
-          `Neplatná hodnota parametru ${arg}. Počet warmup cyklů musí být nezáporné celé číslo.`,
-        );
-      }
-      config.benchmark.warmupIterations = parsed;
-    } else if (arg.startsWith("--iterations=")) {
+    if (
+      arg.startsWith("--iterations=") ||
+      arg.startsWith("--total-iterations=")
+    ) {
       const parsed = Number.parseInt(arg.split("=")[1], 10);
       if (!Number.isInteger(parsed) || parsed < 1) {
         throw new Error(
-          `Neplatná hodnota parametru ${arg}. Počet měřených iterací musí být celé číslo >= 1.`,
+          `Neplatná hodnota parametru ${arg}. Celkový počet iterací musí být celé číslo >= 1.`,
         );
       }
-      config.benchmark.measuredIterations = parsed;
+      config.benchmark.totalIterations = parsed;
+    } else if (arg.startsWith("--trim-initial=")) {
+      const parsed = Number.parseInt(arg.split("=")[1], 10);
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        throw new Error(
+          `Neplatná hodnota parametru ${arg}. Počet oříznutých úvodních iterací musí být celé číslo >= 0.`,
+        );
+      }
+      config.benchmark.trimInitialCount = parsed;
     } else if (arg.startsWith("--workers=")) {
       const parsed = Number.parseInt(arg.split("=")[1], 10);
       if (!Number.isInteger(parsed) || parsed < 1) {

@@ -75,13 +75,22 @@ function validateMethodologyConsistency(loadedRuntimes) {
       );
     }
 
+    const baseRuns =
+      baseCfg?.runs ?? baseCfg?.measuredIterations;
+    const rtRuns =
+      rtCfg?.runs ?? rtCfg?.measuredIterations;
+    const baseDur =
+      baseCfg?.durationSeconds ?? baseCfg?.durationSec;
+    const rtDur =
+      rtCfg?.durationSeconds ?? rtCfg?.durationSec;
+
     if (
-      rtCfg?.measuredIterations !== baseCfg?.measuredIterations ||
-      rtCfg?.durationSec !== baseCfg?.durationSec ||
+      rtRuns !== baseRuns ||
+      rtDur !== baseDur ||
       rtCfg?.connections !== baseCfg?.connections
     ) {
       warnings.push(
-        `Odlišné parametry zátěže: ${base.label} (N=${baseCfg?.measuredIterations}, ${baseCfg?.durationSec}s, ${baseCfg?.connections} conn) vs. ${rt.label} (N=${rtCfg?.measuredIterations}, ${rtCfg?.durationSec}s, ${rtCfg?.connections} conn).`,
+        `Odlišné parametry zátěže: ${base.label} (Běhy=${baseRuns}, ${baseDur}s, ${baseCfg?.connections} conn) vs. ${rt.label} (Běhy=${rtRuns}, ${rtDur}s, ${rtCfg?.connections} conn).`,
       );
     }
   }
@@ -252,10 +261,18 @@ async function main() {
 
   for (const rt of loadedRuntimes) {
     const cfg = rt.data.benchmarkConfig ?? {};
+    const runs = cfg.runs ?? cfg.measuredIterations ?? 10;
+    const dur = cfg.durationSeconds ?? cfg.durationSec ?? 45;
+    const targetSec = cfg.targetSteadyStateSeconds ?? 30;
+    const intervalSec = cfg.sampleIntervalSeconds ?? 1;
+    const trimCount = cfg.trimInitialCount ?? 0;
     console.log(
-      `  • ${padRight(rt.label, 10)} : ${rt.version} (N = ${cfg.measuredIterations ?? 10} × ${cfg.durationSec ?? 30}s, Warmup = ${cfg.warmupDurationSec ?? 10}s, Spojení = ${cfg.connections ?? 50})`,
+      `  • ${padRight(rt.label, 10)} : ${rt.version} (Běhy = ${runs} × ${dur}s, Cíl steady-state = ${targetSec}s, Tiky = ${intervalSec}s, Spojení = ${cfg.connections ?? 50}, Trim = ${trimCount}s)`,
     );
   }
+  console.log(
+    "  (Předběžné statistiky nad souvislým záznamem; finální oříznutí náběhu probíhá v EDA nad http_raw_<runtime>.json)",
+  );
   console.log("  (★ označuje nejlepší medián p50 v dané disciplíně)");
 
   validateMethodologyConsistency(loadedRuntimes);
@@ -278,6 +295,11 @@ async function main() {
   const unifiedComparison = {
     category: "01-http",
     generatedAt: new Date().toISOString(),
+    warmupStrategy: "continuous-recorded-for-eda",
+    stabilizationPauseRemoved: true,
+    preliminarySummary: true,
+    summaryNote:
+      "Předběžné statistiky nad kompletním nezkráceným záznamem (trimInitialCount = 0). Finální oříznutí náběhové fáze probíhá až v EDA nad http_raw_<runtime>.json.",
     environments: {},
     scenarios: {},
   };

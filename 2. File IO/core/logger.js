@@ -35,28 +35,29 @@ export function logInfo(message) {
 }
 
 /**
- * Vypíše průběh iterace (warmup nebo měřený běh).
+ * Vypíše průběh jedné zaznamenané iterace v souvislé měřené smyčce.
  *
- * @param {'WARMUP' | 'RUN'} phase
  * @param {number} current
  * @param {number} total
  * @param {object} metrics
  */
-export function logIteration(phase, current, total, metrics) {
+export function logIteration(current, total, metrics) {
   const indexStr = `${String(current).padStart(2, " ")}/${String(total).padStart(2, " ")}`;
-  const tag = phase === "WARMUP" ? "WARMUP" : "MĚŘENÍ";
-  const hexChecksum = `0x${(metrics.checksum >>> 0).toString(16).padStart(8, "0")}`;
+  const hexChecksum =
+    metrics.checksumHex ??
+    `0x${(metrics.checksum >>> 0).toString(16).padStart(8, "0")}`;
   console.log(
-    `  [${tag} ${indexStr}] ` +
-      `Zápis: ${metrics.writeMs.toFixed(2).padStart(8, " ")} ms (${metrics.writeThroughputMBps.toFixed(1).padStart(7, " ")} MB/s) | ` +
-      `Čtení: ${metrics.readMs.toFixed(2).padStart(8, " ")} ms (${metrics.readThroughputMBps.toFixed(1).padStart(7, " ")} MB/s) | ` +
+    `  [ITERACE ${indexStr}] ` +
+      `t=${metrics.elapsedSinceStartMs.toFixed(0).padStart(6, " ")} ms | ` +
+      `Zápis: ${metrics.writeMs.toFixed(2).padStart(7, " ")} ms (${metrics.writeThroughputMBps.toFixed(1).padStart(7, " ")} MB/s) | ` +
+      `Čtení: ${metrics.readMs.toFixed(2).padStart(7, " ")} ms (${metrics.readThroughputMBps.toFixed(1).padStart(7, " ")} MB/s) | ` +
       `Checksum: ${hexChecksum} | ` +
       `RSS po: ${metrics.rssAfterMB.toFixed(1)} MB`,
   );
 }
 
 /**
- * Vypíše přehlednou souhrnnou tabulku statistik pro daný scénář do konzole.
+ * Vypíše přehlednou souhrnnou tabulku předběžných statistik pro daný scénář do konzole.
  *
  * @param {string} scenarioTitle
  * @param {object} summary
@@ -66,7 +67,7 @@ export function logScenarioSummary(scenarioTitle, summary) {
     summary.checksumHex ??
     `0x${((summary.checksum ?? 0) >>> 0).toString(16).padStart(8, "0")}`;
   console.log(
-    `\n  Souhrnné výsledky – ${scenarioTitle} (N = ${summary.iterations}, Checksum = ${hexChecksum}):`,
+    `\n  Předběžné souhrnné výsledky (souvislý záznam pro EDA) – ${scenarioTitle} (Celkem = ${summary.totalIterations}, Cíl steady-state = ${summary.targetSteadyStateIterations}, Checksum = ${hexChecksum}):`,
   );
   console.log(
     "  ──────────────────────────────────────────────────────────────────────",
@@ -75,6 +76,7 @@ export function logScenarioSummary(scenarioTitle, summary) {
   const formatRow = (label, stats, unit) =>
     `  ${label.padEnd(20, " ")} | ` +
     `p50: ${String(stats.p50.toFixed(2)).padStart(9, " ")} ${unit} | ` +
+    `IQR: ${String(stats.iqr.toFixed(2)).padStart(8, " ")} ${unit} | ` +
     `p95: ${String(stats.p95.toFixed(2)).padStart(9, " ")} ${unit} | ` +
     `p99: ${String(stats.p99.toFixed(2)).padStart(9, " ")} ${unit} | ` +
     `Ø: ${String(stats.mean.toFixed(2)).padStart(9, " ")} ± ${String(stats.stdDev.toFixed(2)).padStart(7, " ")} ${unit}`;
@@ -112,44 +114,29 @@ export function logScenarioSummary(scenarioTitle, summary) {
 }
 
 /**
- * Spustí kompletní životní cyklus jednoho scénáře (Setup -> Warmup -> Měřené iterace -> Cleanup)
- * a vrátí surová i agregovaná data. Sdíleno mezi Node.js, Deno a Bun.
- *
- * @param {object} scenario Objekt scénáře se metodami setup(), runIteration(i), cleanup()
- * @param {number} warmupCount Počet zahřívacích cyklů
- * @param {number} iterationCount Počet měřených iterací N
+ * Spustí kompletní životní cyklus jednoho scénáře v jedné souvislé smyčce od 1. iterace
+ * bez zahazovaného warmupu a bez umělé stabilizační pauzy (se zachováním cleanupCooldownMs).
  */
-export async function executeScenario(scenario, warmupCount, iterationCount) {
+export async function executeScenario(
+  scenario,
+  totalIterations,
+  { targetSteadyStateIterations = 30, trimInitialCount = 0 } = {},
+) {
   logSection(scenario.name);
   logInfo(`Popis: ${scenario.description}`);
   logInfo(
-    `Zahřívací fáze (Warmup): ${warmupCount} cyklů | Měřené iterace: N = ${iterationCount}`,
+    `Metodika (souvislý záznam pro EDA): Celkem iterací = ${totalIterations} (cíl steady-state: N = ${targetSteadyStateIterations}, cleanupCooldownMs = ${scenario.config.cleanupCooldownMs} ms)`,
   );
 
   await scenario.setup();
 
   try {
-    // 1. Zahřívací fáze (Warmup) – stabilizace JIT a bufferů
-    for (let w = 1; w <= warmupCount; w++) {
-      const warmupMetrics = await scenario.runIteration(w);
-      logIteration("WARMUP", w, warmupCount, warmupMetrics);
-    }
-
-    // Stabilizační pauza (200 ms) mezi Warmupem a 1. měřenou iterací pro doznění I/O operací OS
-    if (warmupCount > 0) {
-      await new Promise((resolve) => setTimeout(resolve, 200));
-    }
-
-    console.log(
-      "  ----------------------------------------------------------------------",
-    );
-
-    // 2. Měřená fáze (N nezávislých iterací)
     const rawResults = [];
     let scenarioChecksum = 0;
+    const scenarioStartPerf = performance.now();
 
-    for (let i = 1; i <= iterationCount; i++) {
-      const metrics = await scenario.runIteration(i);
+    for (let i = 1; i <= totalIterations; i++) {
+      const metrics = await scenario.runIteration(i, scenarioStartPerf);
       if (!Number.isInteger(metrics.checksum) || metrics.checksum === 0) {
         throw new Error(
           `Neplatný kontrolní součet (checksum=${metrics.checksum}) ve scénáři "${scenario.id}" (iterace ${i}).`,
@@ -161,15 +148,14 @@ export async function executeScenario(scenario, warmupCount, iterationCount) {
         scenarioChecksum = metrics.checksum;
       }
       rawResults.push(metrics);
-      logIteration("RUN", i, iterationCount, metrics);
+      logIteration(i, totalIterations, metrics);
     }
 
-    const summary = buildScenarioSummary(
-      scenario,
-      rawResults,
-      warmupCount,
+    const summary = buildScenarioSummary(scenario, rawResults, {
+      targetSteadyStateIterations,
+      trimInitialCount,
       scenarioChecksum,
-    );
+    });
     logScenarioSummary(scenario.name, summary);
 
     return {
@@ -177,9 +163,11 @@ export async function executeScenario(scenario, warmupCount, iterationCount) {
       raw: {
         scenarioId: scenario.id,
         name: scenario.name,
+        warmupStrategy: "continuous-recorded-for-eda",
+        stabilizationPauseRemoved: true,
         config: scenario.config,
-        warmupIterations: warmupCount,
-        measuredIterations: iterationCount,
+        totalIterations,
+        targetSteadyStateIterations,
         checksum: scenarioChecksum,
         checksumHex: `0x${(scenarioChecksum >>> 0).toString(16).padStart(8, "0")}`,
         iterations: rawResults,
@@ -193,8 +181,6 @@ export async function executeScenario(scenario, warmupCount, iterationCount) {
 
 /**
  * Sdílený hlavní běhový orchestrátor pro kategorii 02-file-io (Node.js, Deno, Bun).
- * Načte konfiguraci, připraví adresář temp/, spustí povolené scénáře, uklidí temp/
- * a vyexportuje raw + summary JSON soubory.
  */
 export async function runFileIoBenchmarkSuite({
   projectRoot = process.cwd(),
@@ -206,6 +192,16 @@ export async function runFileIoBenchmarkSuite({
   const tempDir = path.resolve(projectRoot, config.tempDir);
   const resultsDir = path.resolve(projectRoot, config.resultsDir);
 
+  const totalIterations =
+    config.benchmark.totalIterations ??
+    config.benchmark.measuredIterations ??
+    45;
+  const targetSteadyStateIterations =
+    config.benchmark.targetSteadyStateIterations ?? 30;
+  const trimInitialCount = config.benchmark.trimInitialCount ?? 0;
+  const largeCleanupMs = config.benchmark.cleanupCooldownMs?.largeFile ?? 20;
+  const smallCleanupMs = config.benchmark.cleanupCooldownMs?.smallFiles ?? 50;
+
   logSection(
     `BENCHMARK KATEGORIE 2: SOUBOROVÉ I/O OPERACE (${environment.runtime.toUpperCase()} ${environment.version})`,
   );
@@ -213,7 +209,7 @@ export async function runFileIoBenchmarkSuite({
     `Platforma: ${environment.platform} (${environment.arch}) | CPU: ${environment.cpuModel} (${environment.cpuCores} jader) | RAM: ${environment.totalMemoryMB} MB`,
   );
   logInfo(
-    `Konfigurace: Warmup = ${config.benchmark.warmupIterations}, Iterace N = ${config.benchmark.measuredIterations}`,
+    `Konfigurace (souvislé měření pro EDA): Celkem iterací = ${totalIterations}, Cíl steady-state = ${targetSteadyStateIterations}, Cleanup cooldown = ${largeCleanupMs}/${smallCleanupMs} ms`,
   );
 
   await ensureCleanDir(tempDir);
@@ -224,6 +220,7 @@ export async function runFileIoBenchmarkSuite({
     scenarios.push(
       createLargeFileScenario({
         tempDir,
+        cleanupCooldownMs: largeCleanupMs,
         ...config.scenarios.largeFile,
       }),
     );
@@ -232,6 +229,7 @@ export async function runFileIoBenchmarkSuite({
     scenarios.push(
       createSmallFilesScenario({
         tempDir,
+        cleanupCooldownMs: smallCleanupMs,
         ...config.scenarios.smallFiles,
       }),
     );
@@ -246,17 +244,15 @@ export async function runFileIoBenchmarkSuite({
       const scenario = scenarios[sIdx];
       const { raw, summary, scenarioChecksum } = await executeScenario(
         scenario,
-        config.benchmark.warmupIterations,
-        config.benchmark.measuredIterations,
+        totalIterations,
+        {
+          targetSteadyStateIterations,
+          trimInitialCount,
+        },
       );
       allRawScenarios[scenario.id] = raw;
       allSummaryScenarios[scenario.id] = summary;
       globalChecksum = (Math.imul(globalChecksum, 31) + scenarioChecksum) | 0;
-
-      // Stabilizační pauza mezi scénáři (Varianta A -> Varianta B) pro vyprázdnění dirty pages v OS
-      if (sIdx < scenarios.length - 1) {
-        await new Promise((resolve) => setTimeout(resolve, 200));
-      }
     }
   } finally {
     await ensureCleanDir(tempDir);
@@ -269,11 +265,25 @@ export async function runFileIoBenchmarkSuite({
     blackholeAccumulator: blackholeState,
   };
 
+  const benchmarkConfigExport = {
+    warmupStrategy: "continuous-recorded-for-eda",
+    totalIterations,
+    measuredIterations: totalIterations,
+    targetSteadyStateIterations,
+    trimInitialCount,
+    stabilizationPauseRemoved: true,
+    preliminarySummary: true,
+    cleanupCooldownMs: {
+      largeFile: largeCleanupMs,
+      smallFiles: smallCleanupMs,
+    },
+  };
+
   const { savedRawPath, savedSummaryPath } = await exportBenchmarkResults({
     resultsDir,
     category: config.category,
     environment,
-    benchmarkConfig: config.benchmark,
+    benchmarkConfig: benchmarkConfigExport,
     globalChecksum: globalChecksumMeta,
     allRawScenarios,
     allSummaryScenarios,
@@ -284,10 +294,10 @@ export async function runFileIoBenchmarkSuite({
     `Globální kontrolní součet (Checksum): ${globalChecksumMeta.hex} (${globalChecksumMeta.value})`,
   );
   logInfo(
-    `Surová data (N = ${config.benchmark.measuredIterations}) uložena do: ${savedRawPath}`,
+    `Surová data všech ${totalIterations} iterací uložena do: ${savedRawPath}`,
   );
   logInfo(
-    `Agregované statistiky (p50, p95, p99, Ø, σ) uloženy do: ${savedSummaryPath}`,
+    `Předběžné agregované statistiky (p50, IQR, p95, p99, Ø, σ) uloženy do: ${savedSummaryPath}`,
   );
 }
 

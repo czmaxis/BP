@@ -28,10 +28,10 @@ Detailní přehled všech příkazů naleznete v souboru [COMMANDS.md](file:///f
 ### Hlavní spuštění (Všechna 3 prostředí lokálně)
 
 ```bash
-# Plný běh všech 3 prostředí (10 warmup + 30 iterací) + srovnávací tabulka
+# Plný běh všech 3 prostředí (45 souvislých zaznamenaných iterací pro EDA, cíl steady-state 30) + srovnávací tabulka
 npm start
 
-# Rychlý ověřovací běh všech 3 prostředí (2 warmup + 5 iterací)
+# Rychlý ověřovací běh všech 3 prostředí (6 iterací)
 npm run bench:all:quick
 ```
 

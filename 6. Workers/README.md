@@ -27,10 +27,10 @@ Všechna tři prostředí využívají svá nativní vláknová rozhraní a sdí
 ## Rychlé spuštění
 
 ```bash
-# Plný běh všech 3 prostředí (10 warmup + 30 měřených iterací) + verifikace checksumů
+# Plný běh všech 3 prostředí (45 souvislých iterací pro EDA, cíl steady-state 30) + verifikace checksumů
 npm start
 
-# Rychlý ověřovací běh všech 3 prostředí (2 warmup + 5 iterací)
+# Rychlý ověřovací běh všech 3 prostředí (6 iterací)
 npm run bench:all:quick
 
 # Samostatné spuštění pro Node.js / Deno / Bun

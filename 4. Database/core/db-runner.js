@@ -2,13 +2,13 @@
  * Sdílený běhový orchestrátor a logger pro Kategorii 4: Databázové operace (04-database).
  *
  * Zajišťuje:
- * 1. Zahřívací fázi (Warmup = 10 cyklů).
- * 2. Měřenou fázi (N = 30 nezávislých iterací), kde každá iterace pracuje s fyzickým
- *    souborem `.sqlite` v adresáři `temp/` (v režimu WAL) a po skončení iterace jej smaže.
- * 3. Striktní oddělení měřeného času `performance.now()` a čtení RSS paměti od přípravy
- *    a úklidu databázových souborů.
- * 4. Kontrolu platnosti kontrolního součtu (`checksum`) a export do `results/database_raw_<runtime>.json`
- *    a `results/database_summary_<runtime>.json`.
+ * 1. Souvislou měřenou smyčku od 1. iterace do `totalIterations` (výchozí 45, cíl steady-state 30)
+ *    bez zahazovaného warmupu a bez umělé stabilizační pauzy (hranice ustáleného stavu se určuje v EDA).
+ * 2. V každé iteraci práci s fyzickým souborem `.sqlite` v adresáři `temp/` (v režimu WAL) a po skončení
+ *    jeho smazání (`.sqlite`, `-wal`, `-shm`) včetně zachované klidové prodlevy `cleanupCooldownMs` (20 ms).
+ * 3. Striktní oddělení měřeného času `performance.now()` a čtení RSS paměti od přípravy a úklidu DB souborů.
+ * 4. Kontrolu platnosti per-iteration i globálního kontrolního součtu (`checksum`) a export do
+ *    `results/database_raw_<runtime>.json` a `results/database_summary_<runtime>.json`.
  */
 
 import path from "node:path";
@@ -48,14 +48,16 @@ export function logInfo(message) {
 }
 
 /**
- * Vypíše průběh jedné iterace databázového benchmarku.
+ * Vypíše průběh jedné zaznamenané iterace databázového benchmarku.
  */
-export function logDbIteration(phase, current, total, metrics) {
+export function logDbIteration(current, total, metrics) {
   const indexStr = `${String(current).padStart(2, " ")}/${String(total).padStart(2, " ")}`;
-  const tag = phase === "WARMUP" ? "WARMUP" : "MĚŘENÍ";
-  const hexChecksum = `0x${(metrics.checksum >>> 0).toString(16).padStart(8, "0")}`;
+  const hexChecksum =
+    metrics.checksumHex ??
+    `0x${(metrics.checksum >>> 0).toString(16).padStart(8, "0")}`;
   console.log(
-    `  [${tag} ${indexStr}] ` +
+    `  [ITERACE ${indexStr}] ` +
+      `t=${metrics.elapsedSinceStartMs.toFixed(0).padStart(6, " ")} ms | ` +
       `Doba: ${metrics.durationMs.toFixed(2).padStart(7, " ")} ms | ` +
       `Ops: ${metrics.opsPerSec.toFixed(1).padStart(8, " ")} op/s | ` +
       `Řádky: ${metrics.rowsPerSec.toFixed(0).padStart(9, " ")} ř/s | ` +
@@ -65,12 +67,14 @@ export function logDbIteration(phase, current, total, metrics) {
 }
 
 /**
- * Vypíše přehlednou souhrnnou tabulku statistik pro daný databázový scénář.
+ * Vypíše přehlednou souhrnnou tabulku předběžných statistik pro daný databázový scénář.
  */
 export function logDbScenarioSummary(scenarioTitle, summary) {
-  const hexChecksum = `0x${(summary.checksum >>> 0).toString(16).padStart(8, "0")}`;
+  const hexChecksum =
+    summary.checksumHex ??
+    `0x${(summary.checksum >>> 0).toString(16).padStart(8, "0")}`;
   console.log(
-    `\n  Souhrnné výsledky – ${scenarioTitle} (N = ${summary.iterations}, Checksum = ${hexChecksum}):`,
+    `\n  Předběžné souhrnné výsledky (souvislý záznam pro EDA) – ${scenarioTitle} (Celkem = ${summary.totalIterations}, Cíl steady-state = ${summary.targetSteadyStateIterations}, Checksum = ${hexChecksum}):`,
   );
   console.log(
     "  ──────────────────────────────────────────────────────────────────────",
@@ -79,6 +83,7 @@ export function logDbScenarioSummary(scenarioTitle, summary) {
   const formatRow = (label, stats, unit) =>
     `  ${label.padEnd(20, " ")} | ` +
     `p50: ${String(stats.p50.toFixed(2)).padStart(9, " ")} ${unit} | ` +
+    `IQR: ${String(stats.iqr.toFixed(2)).padStart(8, " ")} ${unit} | ` +
     `p95: ${String(stats.p95.toFixed(2)).padStart(9, " ")} ${unit} | ` +
     `p99: ${String(stats.p99.toFixed(2)).padStart(9, " ")} ${unit} | ` +
     `Ø: ${String(stats.mean.toFixed(2)).padStart(9, " ")} ± ${String(stats.stdDev.toFixed(2)).padStart(7, " ")} ${unit}`;
@@ -94,53 +99,28 @@ export function logDbScenarioSummary(scenarioTitle, summary) {
 }
 
 /**
- * Spustí životní cyklus jednoho databázového scénáře (Setup -> Warmup -> Měřené iterace -> Cleanup).
+ * Spustí životní cyklus jednoho databázového scénáře v jedné souvislé smyčce od 1. iterace
+ * bez zahazovaného warmupu a bez umělé stabilizační pauzy (se zachováním cleanupCooldownMs).
  */
-export async function executeDbScenario(scenario, warmupCount, iterationCount) {
+export async function executeDbScenario(
+  scenario,
+  totalIterations,
+  { targetSteadyStateIterations = 30, trimInitialCount = 0 } = {},
+) {
   logSection(scenario.name);
   logInfo(`Popis: ${scenario.description}`);
   logInfo(
-    `Zahřívací fáze (Warmup): ${warmupCount} cyklů | Měřené iterace: N = ${iterationCount}`,
+    `Metodika (souvislý záznam pro EDA): Celkem iterací = ${totalIterations} (cíl steady-state: N = ${targetSteadyStateIterations}, cleanupCooldownMs = ${scenario.config.cleanupCooldownMs} ms)`,
   );
 
   await scenario.setup();
 
   try {
-    // 1. Zahřívací fáze (Warmup) – výsledky se zahazují
-    for (let w = 1; w <= warmupCount; w++) {
-      await scenario.prepareIteration(w);
-      const rssBeforeBytes = getRssBytes();
-      const t0 = performance.now();
-      const runResult = scenario.runIteration(w);
-      const t1 = performance.now();
-      const rssAfterBytes = getRssBytes();
-      const warmupChecksum = await scenario.finishIteration(w, runResult);
-
-      const warmupMetrics = computeDbIterationMetrics({
-        iterationIndex: w,
-        durationMs: t1 - t0,
-        operationsCount: runResult.operationsCount,
-        rowsProcessed: runResult.rowsProcessed,
-        checksum: warmupChecksum,
-        rssBeforeBytes,
-        rssAfterBytes,
-      });
-      logDbIteration("WARMUP", w, warmupCount, warmupMetrics);
-    }
-
-    if (warmupCount > 0) {
-      await new Promise((resolve) => setTimeout(resolve, 200));
-    }
-
-    console.log(
-      "  ----------------------------------------------------------------------",
-    );
-
-    // 2. Měřená fáze (N nezávislých iterací)
     const rawResults = [];
     let scenarioChecksum = 0;
+    const scenarioStartPerf = performance.now();
 
-    for (let i = 1; i <= iterationCount; i++) {
+    for (let i = 1; i <= totalIterations; i++) {
       // Příprava databázového souboru v temp/ a dat mimo měřený čas
       await scenario.prepareIteration(i);
 
@@ -148,9 +128,10 @@ export async function executeDbScenario(scenario, warmupCount, iterationCount) {
       const t0 = performance.now();
       const runResult = scenario.runIteration(i);
       const t1 = performance.now();
+      const elapsedSinceStartMs = t1 - scenarioStartPerf;
       const rssAfterBytes = getRssBytes();
 
-      // Verifikace, uzavření a smazání .sqlite + -wal + -shm souborů mimo měřený čas
+      // Verifikace, uzavření a smazání .sqlite + -wal + -shm souborů (+ cleanupCooldownMs) mimo měřený čas
       const iterChecksum = await scenario.finishIteration(i, runResult);
 
       if (!Number.isInteger(iterChecksum) || iterChecksum === 0) {
@@ -166,6 +147,7 @@ export async function executeDbScenario(scenario, warmupCount, iterationCount) {
 
       const metrics = computeDbIterationMetrics({
         iterationIndex: i,
+        elapsedSinceStartMs,
         durationMs: t1 - t0,
         operationsCount: runResult.operationsCount,
         rowsProcessed: runResult.rowsProcessed,
@@ -175,15 +157,14 @@ export async function executeDbScenario(scenario, warmupCount, iterationCount) {
       });
 
       rawResults.push(metrics);
-      logDbIteration("RUN", i, iterationCount, metrics);
+      logDbIteration(i, totalIterations, metrics);
     }
 
-    const summary = buildDbScenarioSummary(
-      scenario,
-      rawResults,
-      warmupCount,
+    const summary = buildDbScenarioSummary(scenario, rawResults, {
+      targetSteadyStateIterations,
+      trimInitialCount,
       scenarioChecksum,
-    );
+    });
     logDbScenarioSummary(scenario.name, summary);
 
     return {
@@ -191,17 +172,16 @@ export async function executeDbScenario(scenario, warmupCount, iterationCount) {
       raw: {
         scenarioId: scenario.id,
         name: scenario.name,
+        warmupStrategy: "continuous-recorded-for-eda",
+        stabilizationPauseRemoved: true,
         config: scenario.config,
-        warmupIterations: warmupCount,
-        measuredIterations: iterationCount,
+        totalIterations,
+        targetSteadyStateIterations,
         checksum: scenarioChecksum,
         checksumHex: `0x${(scenarioChecksum >>> 0).toString(16).padStart(8, "0")}`,
         iterations: rawResults,
       },
-      summary: {
-        ...summary,
-        checksumHex: `0x${(scenarioChecksum >>> 0).toString(16).padStart(8, "0")}`,
-      },
+      summary,
     };
   } finally {
     await scenario.cleanup();
@@ -221,6 +201,15 @@ export async function runDatabaseBenchmarkSuite({
   const tempDir = path.resolve(projectRoot, config.tempDir);
   const resultsDir = path.resolve(projectRoot, config.resultsDir);
 
+  const totalIterations =
+    config.benchmark.totalIterations ??
+    config.benchmark.measuredIterations ??
+    45;
+  const targetSteadyStateIterations =
+    config.benchmark.targetSteadyStateIterations ?? 30;
+  const trimInitialCount = config.benchmark.trimInitialCount ?? 0;
+  const cleanupCooldownMs = config.benchmark.cleanupCooldownMs ?? 20;
+
   logSection(
     `BENCHMARK KATEGORIE 4: DATABÁZOVÉ OPERACE (${environment.runtime.toUpperCase()} ${environment.version})`,
   );
@@ -228,7 +217,7 @@ export async function runDatabaseBenchmarkSuite({
     `Platforma: ${environment.platform} (${environment.arch}) | CPU: ${environment.cpuModel} (${environment.cpuCores} jader) | RAM: ${environment.totalMemoryMB} MB`,
   );
   logInfo(
-    `Ovladač SQLite: ${driverName} | Konfigurace: Warmup = ${config.benchmark.warmupIterations}, Iterace N = ${config.benchmark.measuredIterations}`,
+    `Ovladač SQLite: ${driverName} | Souvislé měření pro EDA: Celkem = ${totalIterations}, Cíl steady-state = ${targetSteadyStateIterations}, Cleanup cooldown = ${cleanupCooldownMs} ms`,
   );
 
   await ensureCleanDir(tempDir);
@@ -239,6 +228,7 @@ export async function runDatabaseBenchmarkSuite({
     scenarios.push(
       createBatchInsertScenarioTemplate({
         tempDir,
+        cleanupCooldownMs,
         ...config.scenarios.batchInsert,
         openDatabase,
         driverName,
@@ -249,6 +239,7 @@ export async function runDatabaseBenchmarkSuite({
     scenarios.push(
       createComplexSelectScenarioTemplate({
         tempDir,
+        cleanupCooldownMs,
         ...config.scenarios.complexSelect,
         openDatabase,
         driverName,
@@ -265,17 +256,16 @@ export async function runDatabaseBenchmarkSuite({
       const scenario = scenarios[sIdx];
       const { raw, summary, scenarioChecksum } = await executeDbScenario(
         scenario,
-        config.benchmark.warmupIterations,
-        config.benchmark.measuredIterations,
+        totalIterations,
+        {
+          targetSteadyStateIterations,
+          trimInitialCount,
+        },
       );
 
       allRawScenarios[scenario.id] = raw;
       allSummaryScenarios[scenario.id] = summary;
       globalChecksum = (Math.imul(globalChecksum, 31) + scenarioChecksum) | 0;
-
-      if (sIdx < scenarios.length - 1) {
-        await new Promise((resolve) => setTimeout(resolve, 200));
-      }
     }
   } finally {
     await ensureCleanDir(tempDir);
@@ -292,14 +282,23 @@ export async function runDatabaseBenchmarkSuite({
     blackholeAccumulator: blackholeState,
   };
 
+  const benchmarkConfigExport = {
+    warmupStrategy: "continuous-recorded-for-eda",
+    totalIterations,
+    measuredIterations: totalIterations,
+    targetSteadyStateIterations,
+    trimInitialCount,
+    stabilizationPauseRemoved: true,
+    preliminarySummary: true,
+    cleanupCooldownMs,
+    driver: driverName,
+  };
+
   const { savedRawPath, savedSummaryPath } = await exportBenchmarkResults({
     resultsDir,
     category: config.category,
     environment,
-    benchmarkConfig: {
-      ...config.benchmark,
-      driver: driverName,
-    },
+    benchmarkConfig: benchmarkConfigExport,
     globalChecksum: globalChecksumMeta,
     allRawScenarios,
     allSummaryScenarios,
@@ -311,9 +310,9 @@ export async function runDatabaseBenchmarkSuite({
     `Globální kontrolní součet (Checksum): ${globalChecksumMeta.hex} (${globalChecksumMeta.value})`,
   );
   logInfo(
-    `Surová data (N = ${config.benchmark.measuredIterations}) uložena do: ${savedRawPath}`,
+    `Surová data všech ${totalIterations} iterací uložena do: ${savedRawPath}`,
   );
   logInfo(
-    `Agregované statistiky (p50, p95, p99, Ø, σ) uloženy do: ${savedSummaryPath}`,
+    `Předběžné agregované statistiky (p50, IQR, p95, p99, Ø, σ) uloženy do: ${savedSummaryPath}`,
   );
 }

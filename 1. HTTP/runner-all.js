@@ -5,7 +5,7 @@
  * 1. Zjistí dostupnost binárek Node.js, Deno, Bun a zátěžového generátoru (autocannon / wrk / builtin).
  * 2. Sekvenčně pro každé prostředí (Node.js -> Deno -> Bun):
  *    - Spustí příslušný HTTP server jako izolovaný podproces na dedikovaném portu.
- *    - Provede 10s zahřívací fázi (Warmup) a N=10 měřených 30s zátěžových běhů pro:
+ *    - Provede N=10 souvislých 45s zátěžových běhů (se záznamem 1s časové řady od 1. sekundy pro EDA) pro:
  *      a) GET /plaintext
  *      b) GET /json
  *      c) POST /echo
@@ -15,7 +15,7 @@
  *    křížové srovnávací tabulky a uložení results/http_comparison.json.
  *
  * Podporuje přepínače:
- *   --quick --iterations=N --duration=S --warmup-duration=S --connections=C --endpoint=plaintext|json|echo
+ *   --quick --runs=N --iterations=N --duration=S --sample-interval=S --connections=C --endpoint=plaintext|json|echo
  */
 
 import os from "node:os";
@@ -114,7 +114,7 @@ async function main() {
     });
 
     if (i < runtimeTargets.length - 1) {
-      logInfo("Stabilizační pauza (1 000 ms) před dalším prostředím...");
+      logInfo("Čekání na uvolnění síťového portu OS (1 000 ms) před dalším prostředím...");
       await new Promise((resolve) => setTimeout(resolve, 1000));
     }
   }

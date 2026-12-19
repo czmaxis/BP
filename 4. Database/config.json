@@ -3,8 +3,12 @@
   "tempDir": "./temp",
   "resultsDir": "./results",
   "benchmark": {
-    "warmupIterations": 10,
-    "measuredIterations": 30
+    "warmupStrategy": "continuous-recorded-for-eda",
+    "totalIterations": 45,
+    "targetSteadyStateIterations": 30,
+    "trimInitialCount": 0,
+    "stabilizationPauseRemoved": true,
+    "cleanupCooldownMs": 20
   },
   "docker": {
     "cpus": "2",

@@ -127,6 +127,7 @@ export function generateDeterministicUsers(count, seed = 0x41424344) {
 export function createBatchInsertScenarioTemplate({
   tempDir,
   batchSize = 1000,
+  cleanupCooldownMs = 20,
   openDatabase,
   driverName,
 }) {
@@ -150,6 +151,7 @@ export function createBatchInsertScenarioTemplate({
       cacheSizeKiB: 16000,
       tempStore: "MEMORY",
       mmapSize: 0,
+      cleanupCooldownMs,
     },
 
     async setup() {
@@ -249,7 +251,11 @@ export function createBatchInsertScenarioTemplate({
           currentDb = null;
         }
         await removeDatabaseFiles(currentDbPath);
-        await new Promise((resolve) => setTimeout(resolve, 20));
+        if (cleanupCooldownMs > 0) {
+          await new Promise((resolve) =>
+            setTimeout(resolve, cleanupCooldownMs),
+          );
+        }
       }
 
       return checksum;
@@ -283,6 +289,7 @@ export function createComplexSelectScenarioTemplate({
   seedRowCount = 10000,
   queriesPerIteration = 25,
   queryLimit = 500,
+  cleanupCooldownMs = 20,
   openDatabase,
   driverName,
 }) {
@@ -309,6 +316,7 @@ export function createComplexSelectScenarioTemplate({
       cacheSizeKiB: 16000,
       tempStore: "MEMORY",
       mmapSize: 0,
+      cleanupCooldownMs,
     },
 
     async setup() {
@@ -441,7 +449,11 @@ export function createComplexSelectScenarioTemplate({
         }
       } finally {
         await removeDatabaseFiles(currentDbPath);
-        await new Promise((resolve) => setTimeout(resolve, 20));
+        if (cleanupCooldownMs > 0) {
+          await new Promise((resolve) =>
+            setTimeout(resolve, cleanupCooldownMs),
+          );
+        }
       }
       return runResult.checksum;
     },

@@ -23,17 +23,17 @@ Všechna tři prostředí spouštějí **100% identické výpočetní algoritmy*
 
 - **Deterministická mutace vstupu (`prepareIteration(i)`):** Před každou iterací $i$ (striktně mimo měřený čas `performance.now()`) se vstupní struktury deterministicky zmutují podle indexu $i$, takže JIT kompilátor nemůže kešovat konstantní výsledek.
 - **Vynucený akumulátor (Blackhole & Checksum):** Každá iterace vrací deterministický 32bitový kontrolní součet (`checksum`), který se akumuluje do globálního akumulátoru a na konci měření se v [`compare.js`](file:///f:/unicorn/zdrojaky/BP/3.%20CPU/compare.js) automaticky ověřuje, že `checksum` je mezi Node.js, Deno a Bun **bitově shodný**.
-- **Metodika měření:** 50 zahřívacích cyklů (Warmup) následovaných $N = 30$ měřenými iteracemi. Časování `performance.now()` a čtení RSS paměti probíhají výhradně na hranicích ucelených iterací.
+- **Metodika měření (souvislý záznam pro EDA):** 80 souvislých zaznamenaných iterací od 1. iterace bez zahazovaného warmupu a bez meziresetu (cíl ustáleného vzorku po oříznutí v EDA: $N = 30$). Časování `performance.now()` a čtení RSS paměti probíhají výhradně na hranicích ucelených iterací.
 
 ---
 
 ## Rychlé spuštění
 
 ```bash
-# Plný běh všech 3 prostředí (50 warmup + 30 měřených iterací) + verifikace checksumů
+# Plný běh všech 3 prostředí (80 souvislých iterací pro EDA, cíl steady-state 30) + verifikace checksumů
 npm start
 
-# Rychlý ověřovací běh všech 3 prostředí (5 warmup + 5 iterací)
+# Rychlý ověřovací běh všech 3 prostředí (6 iterací)
 npm run bench:all:quick
 
 # Samostatné spuštění pro Node.js / Deno / Bun

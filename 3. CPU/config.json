@@ -2,8 +2,11 @@
   "category": "03-cpu",
   "resultsDir": "./results",
   "benchmark": {
-    "warmupIterations": 50,
-    "measuredIterations": 30
+    "warmupStrategy": "continuous-recorded-for-eda",
+    "totalIterations": 80,
+    "targetSteadyStateIterations": 30,
+    "trimInitialCount": 0,
+    "stabilizationPauseRemoved": true
   },
   "docker": {
     "cpus": "2",

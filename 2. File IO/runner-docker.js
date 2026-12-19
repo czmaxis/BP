@@ -14,7 +14,7 @@
  * Použití:
  *   node runner-docker.js
  *   node runner-docker.js --runtime=node
- *   node runner-docker.js --warmup=2 --iterations=5
+ *   node runner-docker.js --iterations=6
  *   node runner-docker.js --cpus=1 --memory=2g
  */
 
@@ -101,8 +101,9 @@ async function parseOptions() {
     } else if (arg === "--skip-build") {
       options.skipBuild = true;
     } else if (
-      arg.startsWith("--warmup=") ||
       arg.startsWith("--iterations=") ||
+      arg.startsWith("--total-iterations=") ||
+      arg.startsWith("--trim-initial=") ||
       arg.startsWith("--scenario=")
     ) {
       options.passthroughArgs.push(arg);
@@ -110,11 +111,13 @@ async function parseOptions() {
   }
 
   if (isQuick) {
-    if (!options.passthroughArgs.some((a) => a.startsWith("--warmup="))) {
-      options.passthroughArgs.push("--warmup=2");
-    }
-    if (!options.passthroughArgs.some((a) => a.startsWith("--iterations="))) {
-      options.passthroughArgs.push("--iterations=5");
+    if (
+      !options.passthroughArgs.some(
+        (a) =>
+          a.startsWith("--iterations=") || a.startsWith("--total-iterations="),
+      )
+    ) {
+      options.passthroughArgs.push("--iterations=6");
     }
   }
 

@@ -204,6 +204,7 @@ export function calculateStats(
  */
 export function computeWorkerIterationMetrics({
   iterationIndex,
+  elapsedSinceStartMs = 0,
   durationMs,
   workerCount,
   bytesProcessed = 0,
@@ -215,16 +216,20 @@ export function computeWorkerIterationMetrics({
   const durationSec = durationMs / 1000;
   const totalSizeMB = bytesToMB(bytesProcessed);
   const rssPeakBytes = Math.max(rssBeforeBytes, rssAfterBytes);
+  const throughputMBps =
+    bytesProcessed > 0 ? round(totalSizeMB / durationSec, 2) : 0;
 
   return {
     iteration: iterationIndex,
+    elapsedSinceStartMs: round(elapsedSinceStartMs, 3),
     workerCount,
     bytesProcessed,
     durationMs: cleanDurationMs,
     opsPerSec: round(1 / durationSec, 2),
-    throughputMBps:
-      bytesProcessed > 0 ? round(totalSizeMB / durationSec, 2) : 0,
+    throughputMBps,
+    mbPerSec: throughputMBps,
     checksum,
+    checksumHex: `0x${(checksum >>> 0).toString(16).padStart(8, "0")}`,
     rssBeforeBytes,
     rssAfterBytes,
     rssPeakBytes,
@@ -236,14 +241,25 @@ export function computeWorkerIterationMetrics({
 }
 
 /**
- * Sestaví souhrnné statistiky z N měřených iterací pro daný Worker scénář.
+ * Sestaví předběžné souhrnné statistiky ze souvislého záznamu iterací pro daný Worker scénář.
+ * Zachovává harmonický průměr pro rychlostní metriky (`opsPerSec`, `throughputMBps`).
  */
 export function buildWorkerScenarioSummary(
   scenario,
   rawIterations,
-  warmupIterations,
-  scenarioChecksum,
+  {
+    targetSteadyStateIterations = 30,
+    trimInitialCount = 0,
+    scenarioChecksum = 0,
+  } = {},
 ) {
+  const effectiveTrim =
+    trimInitialCount > 0 && trimInitialCount < rawIterations.length
+      ? trimInitialCount
+      : 0;
+  const evaluatedSlice =
+    effectiveTrim > 0 ? rawIterations.slice(effectiveTrim) : rawIterations;
+
   const metricDefs = [
     { key: "durationMs", lowerIsBetter: true, useHarmonicMean: false },
     { key: "opsPerSec", lowerIsBetter: false, useHarmonicMean: true },
@@ -266,7 +282,7 @@ export function buildWorkerScenarioSummary(
     useHarmonicMean,
     isDifferential = false,
   } of metricDefs) {
-    const values = rawIterations.map((item) => Number(item[key]));
+    const values = evaluatedSlice.map((item) => Number(item[key]));
     metricsSummary[key] = calculateStats(values, 3, {
       lowerIsBetter,
       useHarmonicMean,
@@ -278,10 +294,21 @@ export function buildWorkerScenarioSummary(
     scenarioId: scenario.id,
     name: scenario.name,
     description: scenario.description,
+    warmupStrategy: "continuous-recorded-for-eda",
+    stabilizationPauseRemoved: true,
+    preliminarySummary: true,
+    totalIterations: rawIterations.length,
+    targetSteadyStateIterations,
+    trimInitialCount: effectiveTrim,
+    evaluatedIterations: evaluatedSlice.length,
+    iterations: evaluatedSlice.length,
+    summaryNote:
+      effectiveTrim > 0
+        ? `Předběžné statistiky po oříznutí úvodních ${effectiveTrim} iterací. Finální oříznutí zahřívací fáze probíhá v EDA nad workers_raw_<runtime>.json.`
+        : "Předběžné statistiky nad kompletním nezkráceným záznamem (trimInitialCount = 0). Finální oříznutí zahřívací fáze probíhá až v EDA nad workers_raw_<runtime>.json.",
     config: scenario.config,
-    warmupIterations,
-    iterations: rawIterations.length,
     checksum: scenarioChecksum,
+    checksumHex: `0x${(scenarioChecksum >>> 0).toString(16).padStart(8, "0")}`,
     metrics: metricsSummary,
   };
 }

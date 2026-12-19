@@ -3,10 +3,11 @@
  *
  * Zajišťuje:
  * 1. Spuštění testovaného HTTP serveru (Node.js, Deno, Bun) v samostatném OS podprocesu.
- * 2. Generování HTTP zátěže z odděleného klientského procesu (autocannon / wrk / builtin-net-keepalive).
- * 3. Sběr RSS paměti mimo měřenou zátěž přes endpoint /metrics (prevence Observer Effectu).
- * 4. Výpočet souhrnných statistik (medián p50, p95, p99, průměr, směrodatná odchylka, IQR, min, max)
- *    z N nezávislých běhů a export do results/http_raw_<runtime>.json a results/http_summary_<runtime>.json.
+ * 2. Souvislé 45s zátěžové běhy (N = 10) z odděleného klientského procesu bez zahazovaného warmupu
+ *    a bez umělých stabilizačních pauz, se záznamem 1sekundové časové řady (`timeSeries`) od 1. sekundy pro EDA.
+ * 3. Sběr RSS paměti striktně mimo měřenou zátěž přes endpoint GET /metrics (nulový Observer Effect).
+ * 4. Výpočet předběžných souhrnných statistik (aritmetický průměr pro RPS/MB/s, medián p50, IQR, p95, p99, σ)
+ *    a export do results/http_raw_<runtime>.json a results/http_summary_<runtime>.json.
  */
 
 import { spawn } from "node:child_process";
@@ -153,9 +154,12 @@ export async function stopHttpServerProcess(child) {
 }
 
 /**
- * Detekuje dostupný zátěžový nástroj (autocannon -> wrk -> builtin-net-keepalive).
+ * Detekuje dostupný zátěžový nástroj (výchozí: builtin-net-keepalive s 1s časovou řadou).
  */
-export async function detectHttpLoadTool(preferredTool = "auto", projectRoot) {
+export async function detectHttpLoadTool(
+  preferredTool = "builtin",
+  projectRoot,
+) {
   if (preferredTool === "builtin") {
     return { type: "builtin", bin: process.execPath };
   }
@@ -197,7 +201,7 @@ export async function detectHttpLoadTool(preferredTool = "auto", projectRoot) {
 }
 
 /**
- * Spustí zátěžový test v samostatném externím procesu a vrátí sjednocený výsledek.
+ * Spustí zátěžový test v samostatném externím procesu a vrátí sjednocený výsledek včetně 1s `timeSeries`.
  */
 export async function executeExternalLoadRun({
   loadTool,
@@ -205,7 +209,8 @@ export async function executeExternalLoadRun({
   method = "GET",
   body = null,
   connections = 50,
-  durationSec = 30,
+  durationSec = 45,
+  sampleIntervalSec = 1,
   pipelining = 1,
   projectRoot,
 }) {
@@ -236,12 +241,14 @@ export async function executeExternalLoadRun({
     return {
       tool: "autocannon",
       durationSec: round(ac.duration || durationSec, 3),
+      sampleIntervalSec,
       connections,
       totalRequests: ac.requests?.total ?? ac["2xx"] ?? 0,
       rps: round(ac.requests?.average ?? ac.requests?.mean ?? 0, 2),
       totalBytes: ac.throughput?.total ?? 0,
       throughputMBps: round(bytesToMB(ac.throughput?.average ?? 0), 3),
       errors: (ac.errors ?? 0) + (ac.timeouts ?? 0) + (ac.non2xx ?? 0),
+      timeouts: ac.timeouts ?? 0,
       latency: {
         min: round(ac.latency?.min ?? 0, 3),
         p50: round(ac.latency?.p50 ?? 0, 3),
@@ -251,6 +258,7 @@ export async function executeExternalLoadRun({
         mean: round(ac.latency?.average ?? ac.latency?.mean ?? 0, 3),
         stdDev: round(ac.latency?.stddev ?? 0, 3),
       },
+      timeSeries: [],
     };
   }
 
@@ -291,12 +299,14 @@ export async function executeExternalLoadRun({
     return {
       tool: "wrk",
       durationSec,
+      sampleIntervalSec,
       connections,
       totalRequests: totalReq,
       rps: round(rps, 2),
       totalBytes: 0,
       throughputMBps: 0,
       errors: 0,
+      timeouts: 0,
       latency: {
         min: 0,
         p50: round(parseTimeMs(p50Match?.[1]), 3),
@@ -306,10 +316,11 @@ export async function executeExternalLoadRun({
         mean: round(parseTimeMs(latMatch?.[1]), 3),
         stdDev: round(parseTimeMs(latMatch?.[2]), 3),
       },
+      timeSeries: [],
     };
   }
 
-  // Samostatný externí proces core/http-load-client.js
+  // Samostatný externí proces core/http-load-client.js se záznamem 1s časové řady (timeSeries)
   const loadClientScript = path.join(__dirname, "http-load-client.js");
   const args = [
     loadClientScript,
@@ -317,6 +328,7 @@ export async function executeExternalLoadRun({
     `--method=${method}`,
     `--connections=${connections}`,
     `--duration=${durationSec}`,
+    `--sample-interval=${sampleIntervalSec}`,
   ];
   if (body) {
     args.push(`--body=${body}`);
@@ -332,10 +344,12 @@ export async function executeExternalLoadRun({
 }
 
 /**
- * Vypočítá standardizovaný objekt metrik pro jeden měřený běh HTTP benchmarku.
+ * Vypočítá standardizovaný objekt metrik pro jeden souvislý běh HTTP benchmarku
+ * (včetně sekundové časové řady `timeSeries` od 1. sekundy zátěže).
  */
 export function computeHttpIterationMetrics({
   iterationIndex,
+  elapsedSinceStartMs,
   loadResult,
   rssBeforeBytes,
   rssAfterBytes,
@@ -343,8 +357,11 @@ export function computeHttpIterationMetrics({
   const rssPeakBytes = Math.max(rssBeforeBytes, rssAfterBytes);
 
   return {
+    run: iterationIndex,
     iteration: iterationIndex,
+    elapsedSinceStartMs: round(elapsedSinceStartMs, 3),
     durationSec: loadResult.durationSec,
+    sampleIntervalSec: loadResult.sampleIntervalSec ?? 1,
     connections: loadResult.connections,
     totalRequests: loadResult.totalRequests,
     rps: round(loadResult.rps, 2),
@@ -357,6 +374,7 @@ export function computeHttpIterationMetrics({
     latencyMinMs: round(loadResult.latency.min, 3),
     latencyMaxMs: round(loadResult.latency.max, 3),
     errors: loadResult.errors,
+    timeouts: loadResult.timeouts ?? 0,
     rssBeforeBytes,
     rssAfterBytes,
     rssPeakBytes,
@@ -364,17 +382,72 @@ export function computeHttpIterationMetrics({
     rssAfterMB: round(bytesToMB(rssAfterBytes), 3),
     rssPeakMB: round(bytesToMB(rssPeakBytes), 3),
     rssDeltaMB: round(bytesToMB(rssAfterBytes - rssBeforeBytes), 3),
+    timeSeries: Array.isArray(loadResult.timeSeries)
+      ? loadResult.timeSeries
+      : [],
   };
 }
 
 /**
- * Sestaví souhrnné statistiky z N měřených běhů pro daný HTTP endpoint.
+ * Pokud je v konfiguraci zadán nenulový offset `trimInitialCount` (počet úvodních sekund k oříznutí),
+ * přepočítá metriky daného běhu ze zbývajících 1s tiků v `timeSeries`. Při výchozím `trimInitialCount = 0`
+ * vrací kompletní nezkrácený běh.
+ */
+function projectRunWithOptionalTrim(runItem, trimInitialSeconds = 0) {
+  if (
+    !trimInitialSeconds ||
+    trimInitialSeconds <= 0 ||
+    !Array.isArray(runItem.timeSeries) ||
+    runItem.timeSeries.length <= trimInitialSeconds
+  ) {
+    return runItem;
+  }
+
+  const keptTicks = runItem.timeSeries.slice(trimInitialSeconds);
+  const sampleInterval = runItem.sampleIntervalSec ?? 1;
+  const durationSec = keptTicks.length * sampleInterval;
+  const totalRequests = keptTicks.reduce((acc, t) => acc + t.requests, 0);
+  const totalBytes = keptTicks.reduce((acc, t) => acc + t.bytes, 0);
+  const activeTicks = keptTicks.filter((t) => t.requests > 0);
+  const avgTickMetric = (key) =>
+    activeTicks.length > 0
+      ? activeTicks.reduce((acc, t) => acc + Number(t[key] ?? 0), 0) /
+        activeTicks.length
+      : 0;
+
+  return {
+    ...runItem,
+    totalRequests,
+    rps: round(totalRequests / durationSec, 2),
+    throughputMBps: round(bytesToMB(totalBytes) / durationSec, 3),
+    latencyP50Ms: round(avgTickMetric("latencyP50Ms"), 3),
+    latencyP95Ms: round(avgTickMetric("latencyP95Ms"), 3),
+    latencyP99Ms: round(avgTickMetric("latencyP99Ms"), 3),
+    latencyMeanMs: round(avgTickMetric("latencyMeanMs"), 3),
+    latencyMaxMs: round(
+      activeTicks.reduce(
+        (mx, t) => Math.max(mx, Number(t.latencyMaxMs ?? 0)),
+        0,
+      ),
+      3,
+    ),
+  };
+}
+
+/**
+ * Sestaví předběžné souhrnné statistiky z N souvislých běhů pro daný HTTP endpoint.
+ * U HTTP testů s fixním časovým oknem zůstává zachován aritmetický průměr (`useHarmonicMean: false`).
  */
 export function buildHttpScenarioSummary(
   endpointDef,
   rawIterations,
   httpConfig,
 ) {
+  const trimInitialCount = httpConfig.trimInitialCount ?? 0;
+  const evaluatedRuns = rawIterations.map((item) =>
+    projectRunWithOptionalTrim(item, trimInitialCount),
+  );
+
   const metricDefs = [
     { key: "rps", lowerIsBetter: false, useHarmonicMean: false },
     { key: "throughputMBps", lowerIsBetter: false, useHarmonicMean: false },
@@ -402,7 +475,7 @@ export function buildHttpScenarioSummary(
     useHarmonicMean,
     isDifferential = false,
   } of metricDefs) {
-    const values = rawIterations.map((item) => Number(item[key]));
+    const values = evaluatedRuns.map((item) => Number(item[key]));
     metricsSummary[key] = calculateStats(values, 3, {
       lowerIsBetter,
       useHarmonicMean,
@@ -414,32 +487,46 @@ export function buildHttpScenarioSummary(
     scenarioId: endpointDef.id,
     name: endpointDef.name,
     description: endpointDef.description,
+    warmupStrategy: "continuous-recorded-for-eda",
+    stabilizationPauseRemoved: true,
+    preliminarySummary: true,
+    trimInitialCount,
+    summaryNote:
+      trimInitialCount > 0
+        ? `Předběžné statistiky po oříznutí úvodních ${trimInitialCount} s z každého běhu. Finální určení ustáleného stavu probíhá v EDA nad http_raw_<runtime>.json.`
+        : "Předběžné statistiky nad kompletním nezkráceným záznamem (trimInitialCount = 0). Finální oříznutí náběhové fáze probíhá až v EDA nad http_raw_<runtime>.json.",
     config: {
       method: endpointDef.method,
       path: endpointDef.path,
       connections: httpConfig.connections,
-      durationSec: httpConfig.durationSec,
-      warmupDurationSec: httpConfig.warmupDurationSec,
+      runs: rawIterations.length,
+      durationSeconds: httpConfig.durationSeconds,
+      targetSteadyStateSeconds: httpConfig.targetSteadyStateSeconds ?? 30,
+      sampleIntervalSeconds: httpConfig.sampleIntervalSeconds ?? 1,
     },
-    warmupDurationSec: httpConfig.warmupDurationSec,
+    runs: rawIterations.length,
     iterations: rawIterations.length,
+    durationSeconds: httpConfig.durationSeconds,
+    targetSteadyStateSeconds: httpConfig.targetSteadyStateSeconds ?? 30,
+    sampleIntervalSeconds: httpConfig.sampleIntervalSeconds ?? 1,
     metrics: metricsSummary,
   };
 }
 
 /**
- * Vypíše průběh jednoho HTTP běhu (Warmup nebo Měření) do konzole.
+ * Vypíše průběh jednoho souvislého HTTP běhu do konzole.
  */
-export function logHttpIteration(phase, current, total, metrics) {
+export function logHttpIteration(current, total, metrics) {
   const indexStr = `${String(current).padStart(2, " ")}/${String(total).padStart(2, " ")}`;
-  const tag = phase === "WARMUP" ? "WARMUP" : "MĚŘENÍ";
+  const ticksCount = metrics.timeSeries?.length ?? 0;
   console.log(
-    `  [${tag} ${indexStr}] ` +
+    `  [BĚH ${indexStr}] ` +
       `RPS: ${metrics.rps.toFixed(1).padStart(9, " ")} req/s | ` +
       `Tok: ${metrics.throughputMBps.toFixed(2).padStart(6, " ")} MB/s | ` +
       `p50: ${metrics.latencyP50Ms.toFixed(2).padStart(6, " ")} ms | ` +
       `p95: ${metrics.latencyP95Ms.toFixed(2).padStart(6, " ")} ms | ` +
       `p99: ${metrics.latencyP99Ms.toFixed(2).padStart(6, " ")} ms | ` +
+      `Tiky: ${String(ticksCount).padStart(2, " ")}×1s | ` +
       `RSS po: ${metrics.rssAfterMB.toFixed(1)} MB`,
   );
 }
@@ -449,7 +536,7 @@ export function logHttpIteration(phase, current, total, metrics) {
  */
 export function logHttpScenarioSummary(scenarioTitle, summary) {
   console.log(
-    `\n  Souhrnné výsledky – ${scenarioTitle} (N = ${summary.iterations}):`,
+    `\n  Předběžné souhrnné výsledky (nezkrácený záznam pro EDA) – ${scenarioTitle} (Běhy = ${summary.runs} × ${summary.durationSeconds}s):`,
   );
   console.log(
     "  ──────────────────────────────────────────────────────────────────────",
@@ -458,6 +545,7 @@ export function logHttpScenarioSummary(scenarioTitle, summary) {
   const formatRow = (label, stats, unit) =>
     `  ${label.padEnd(20, " ")} | ` +
     `p50: ${String(stats.p50.toFixed(2)).padStart(9, " ")} ${unit} | ` +
+    `IQR: ${String(stats.iqr.toFixed(2)).padStart(8, " ")} ${unit} | ` +
     `p95: ${String(stats.p95.toFixed(2)).padStart(9, " ")} ${unit} | ` +
     `p99: ${String(stats.p99.toFixed(2)).padStart(9, " ")} ${unit} | ` +
     `Ø: ${String(stats.mean.toFixed(2)).padStart(9, " ")} ± ${String(stats.stdDev.toFixed(2)).padStart(7, " ")} ${unit}`;
@@ -468,7 +556,9 @@ export function logHttpScenarioSummary(scenarioTitle, summary) {
   );
   console.log(formatRow("Latence p50", summary.metrics.latencyP50Ms, "ms   "));
   console.log(formatRow("Latence p95", summary.metrics.latencyP95Ms, "ms   "));
-  console.log(formatRow("Latence p99 (Tail)", summary.metrics.latencyP99Ms, "ms   "));
+  console.log(
+    formatRow("Latence p99 (Tail)", summary.metrics.latencyP99Ms, "ms   "),
+  );
   console.log(
     formatRow("Průměrná latence", summary.metrics.latencyMeanMs, "ms   "),
   );
@@ -492,11 +582,18 @@ export async function runHttpBenchmarkForRuntime({
   resultsDir,
 }) {
   const { host, port } = httpConfig;
+  const runsCount = httpConfig.runs ?? 10;
+  const durationSeconds = httpConfig.durationSeconds ?? 45;
+  const targetSteadyStateSeconds = httpConfig.targetSteadyStateSeconds ?? 30;
+  const sampleIntervalSeconds = httpConfig.sampleIntervalSeconds ?? 1;
+  const trimInitialCount = httpConfig.trimInitialCount ?? 0;
 
   logSection(
     `BENCHMARK KATEGORIE 1: VÝKON HTTP SERVERU (${runtimeTarget.label.toUpperCase()})`,
   );
-  logInfo(`Spouštím server podproces: ${runtimeTarget.command} ${runtimeTarget.args.join(" ")}`);
+  logInfo(
+    `Spouštím server podproces: ${runtimeTarget.command} ${runtimeTarget.args.join(" ")}`,
+  );
 
   const { child, initialMetrics } = await startHttpServerProcess({
     runtimeKey: runtimeTarget.key,
@@ -512,7 +609,7 @@ export async function runHttpBenchmarkForRuntime({
     `Server naslouchá na http://${host}:${port} (PID: ${initialMetrics.pid}, Verze: ${environment.version}, Počáteční RSS: ${initialMetrics.rssMB} MB)`,
   );
   logInfo(
-    `Konfigurace zátěže: Nástroj = ${loadTool.type}, Spojení = ${httpConfig.connections}, Doba běhu = ${httpConfig.durationSec}s, Iterace N = ${httpConfig.measuredIterations}, Warmup = ${httpConfig.warmupDurationSec}s`,
+    `Konfigurace zátěže (souvislý záznam pro EDA): Nástroj = ${loadTool.type}, Spojení = ${httpConfig.connections}, Běhy = ${runsCount} × ${durationSeconds}s (cíl steady-state: ${targetSteadyStateSeconds}s, vzorkování: ${sampleIntervalSeconds}s)`,
   );
 
   const allRawScenarios = {};
@@ -531,42 +628,13 @@ export async function runHttpBenchmarkForRuntime({
       logSection(epDef.name);
       logInfo(`Endpoint: ${epDef.method} ${targetUrl}`);
       logInfo(
-        `Zahřívací fáze (Warmup): ${httpConfig.warmupDurationSec} s (${httpConfig.warmupConnections} spojení) | Měřené běhy: N = ${httpConfig.measuredIterations} × ${httpConfig.durationSec} s (${httpConfig.connections} spojení)`,
+        `Metodika: ${runsCount} souvislých běhů × ${durationSeconds} s (${httpConfig.connections} spojení, záznam od 1. sekundy po ${sampleIntervalSeconds} s pro EDA, bez odděleného warmupu)`,
       );
 
-      // 1. Zahřívací fáze (Warmup) – souvislá zátěž, výsledky se zahazují
-      if (httpConfig.warmupDurationSec > 0) {
-        const rssBeforeWarmup = (await fetchServerMetrics(host, port)).rssBytes;
-        const warmupLoad = await executeExternalLoadRun({
-          loadTool,
-          url: targetUrl,
-          method: epDef.method,
-          body: bodyPayload,
-          connections: httpConfig.warmupConnections,
-          durationSec: httpConfig.warmupDurationSec,
-          pipelining: httpConfig.pipelining,
-          projectRoot,
-        });
-        const rssAfterWarmup = (await fetchServerMetrics(host, port)).rssBytes;
-        const warmupMetrics = computeHttpIterationMetrics({
-          iterationIndex: 1,
-          loadResult: warmupLoad,
-          rssBeforeBytes: rssBeforeWarmup,
-          rssAfterBytes: rssAfterWarmup,
-        });
-        logHttpIteration("WARMUP", 1, 1, warmupMetrics);
-
-        // Krátká stabilizační pauza po warmupu
-        await new Promise((r) => setTimeout(r, httpConfig.cooldownMs));
-      }
-
-      console.log(
-        "  ----------------------------------------------------------------------",
-      );
-
-      // 2. Měřená fáze (N nezávislých zátěžových běhů)
       const rawResults = [];
-      for (let i = 1; i <= httpConfig.measuredIterations; i++) {
+      const scenarioStartPerf = performance.now();
+
+      for (let i = 1; i <= runsCount; i++) {
         // Snímání RSS těsně před zátěží mimo měřené okno (nulový Observer Effect)
         const beforeMetrics = await fetchServerMetrics(host, port);
 
@@ -576,57 +644,72 @@ export async function runHttpBenchmarkForRuntime({
           method: epDef.method,
           body: bodyPayload,
           connections: httpConfig.connections,
-          durationSec: httpConfig.durationSec,
+          durationSec: durationSeconds,
+          sampleIntervalSec: sampleIntervalSeconds,
           pipelining: httpConfig.pipelining,
           projectRoot,
         });
+
+        const elapsedSinceStartMs = performance.now() - scenarioStartPerf;
 
         // Snímání RSS těsně po skončení zátěže mimo měřené okno
         const afterMetrics = await fetchServerMetrics(host, port);
 
         const iterMetrics = computeHttpIterationMetrics({
           iterationIndex: i,
+          elapsedSinceStartMs,
           loadResult,
           rssBeforeBytes: beforeMetrics.rssBytes,
           rssAfterBytes: afterMetrics.rssBytes,
         });
 
         rawResults.push(iterMetrics);
-        logHttpIteration("RUN", i, httpConfig.measuredIterations, iterMetrics);
-
-        if (i < httpConfig.measuredIterations) {
-          await new Promise((r) => setTimeout(r, httpConfig.cooldownMs));
-        }
+        logHttpIteration(i, runsCount, iterMetrics);
       }
 
-      const summary = buildHttpScenarioSummary(epDef, rawResults, httpConfig);
+      const summary = buildHttpScenarioSummary(epDef, rawResults, {
+        ...httpConfig,
+        runs: runsCount,
+        durationSeconds,
+        targetSteadyStateSeconds,
+        sampleIntervalSeconds,
+        trimInitialCount,
+      });
       logHttpScenarioSummary(epDef.name, summary);
 
       allRawScenarios[epDef.id] = {
         scenarioId: epDef.id,
         name: epDef.name,
+        warmupStrategy: "continuous-recorded-for-eda",
+        stabilizationPauseRemoved: true,
         config: summary.config,
-        warmupDurationSec: httpConfig.warmupDurationSec,
-        measuredIterations: httpConfig.measuredIterations,
+        runs: runsCount,
+        measuredIterations: runsCount,
+        durationSeconds,
+        targetSteadyStateSeconds,
+        sampleIntervalSeconds,
         iterations: rawResults,
       };
       allSummaryScenarios[epDef.id] = summary;
-
-      if (eIdx < endpointKeys.length - 1) {
-        await new Promise((r) => setTimeout(r, httpConfig.cooldownMs));
-      }
     }
   } finally {
-    logInfo(`Ukončuji HTTP server (${runtimeTarget.label}, PID: ${initialMetrics.pid})...`);
+    logInfo(
+      `Ukončuji HTTP server (${runtimeTarget.label}, PID: ${initialMetrics.pid})...`,
+    );
     await stopHttpServerProcess(child);
   }
 
   const benchmarkConfigSummary = {
-    warmupIterations: 1,
-    warmupDurationSec: httpConfig.warmupDurationSec,
-    warmupConnections: httpConfig.warmupConnections,
-    measuredIterations: httpConfig.measuredIterations,
-    durationSec: httpConfig.durationSec,
+    warmupStrategy: "continuous-recorded-for-eda",
+    stabilizationPauseRemoved: true,
+    preliminarySummary: true,
+    trimInitialCount,
+    runs: runsCount,
+    measuredIterations: runsCount,
+    durationSeconds,
+    durationSec: durationSeconds,
+    targetSteadyStateSeconds,
+    sampleIntervalSeconds,
     connections: httpConfig.connections,
     loadTool: loadTool.type,
   };
@@ -643,9 +726,9 @@ export async function runHttpBenchmarkForRuntime({
 
   logSection(`HTTP BENCHMARK ${runtimeTarget.label.toUpperCase()} DOKONČEN`);
   logInfo(
-    `Surová data (N = ${httpConfig.measuredIterations}) uložena do: ${savedRawPath}`,
+    `Surová data s 1s časovou řadou (Běhy = ${runsCount} × ${durationSeconds}s) uložena do: ${savedRawPath}`,
   );
   logInfo(
-    `Agregované statistiky (p50, p95, p99, Ø, σ) uloženy do: ${savedSummaryPath}`,
+    `Předběžné agregované statistiky (p50, IQR, p95, p99, Ø, σ) uloženy do: ${savedSummaryPath}`,
   );
 }

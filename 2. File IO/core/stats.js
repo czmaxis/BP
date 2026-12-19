@@ -231,6 +231,7 @@ export function calculateStats(
  */
 export function computeIterationMetrics({
   iterationIndex,
+  elapsedSinceStartMs = 0,
   bytesProcessed,
   fileCount = 1,
   writeMs,
@@ -256,20 +257,28 @@ export function computeIterationMetrics({
     rssAfterBytes,
   );
 
+  const totalThroughputMBps = round((totalSizeMB * 2) / totalSec, 3);
+  const totalOpsPerSec = round((fileCount * 2) / totalSec, opsDecimals);
+
   return {
     iteration: iterationIndex,
+    elapsedSinceStartMs: round(elapsedSinceStartMs, 3),
     ...(fileCount > 1 ? { fileCount } : {}),
     bytesProcessed,
     writeMs: cleanWriteMs,
     readMs: cleanReadMs,
     totalMs: cleanTotalMs,
+    durationMs: cleanTotalMs,
     writeThroughputMBps: round(totalSizeMB / writeSec, 3),
     readThroughputMBps: round(totalSizeMB / readSec, 3),
-    totalThroughputMBps: round((totalSizeMB * 2) / totalSec, 3),
+    totalThroughputMBps,
+    mbPerSec: totalThroughputMBps,
     writeOpsPerSec: round(fileCount / writeSec, opsDecimals),
     readOpsPerSec: round(fileCount / readSec, opsDecimals),
-    totalOpsPerSec: round((fileCount * 2) / totalSec, opsDecimals),
+    totalOpsPerSec,
+    opsPerSec: totalOpsPerSec,
     checksum,
+    checksumHex: `0x${(checksum >>> 0).toString(16).padStart(8, "0")}`,
     rssBeforeBytes,
     rssAfterWriteBytes,
     rssAfterBytes,
@@ -283,15 +292,25 @@ export function computeIterationMetrics({
 }
 
 /**
- * Spočítá souhrnné statistiky (p50, p95, p99, průměr, směrodatnou odchylku, IQR, min, max)
- * pro všechny klíčové metriky ze surových výsledků jednotlivých iterací.
+ * Spočítá předběžné souhrnné statistiky (p50, p95, p99, harmonický průměr pro rychlosti, σ, IQR, min, max)
+ * pro všechny klíčové metriky ze surových výsledků souvislého záznamu iterací (s volitelným offsetem `trimInitialCount`).
  */
 export function buildScenarioSummary(
   scenario,
   rawIterations,
-  warmupIterations,
-  scenarioChecksum = 0,
+  {
+    targetSteadyStateIterations = 30,
+    trimInitialCount = 0,
+    scenarioChecksum = 0,
+  } = {},
 ) {
+  const effectiveTrim =
+    trimInitialCount > 0 && trimInitialCount < rawIterations.length
+      ? trimInitialCount
+      : 0;
+  const evaluatedSlice =
+    effectiveTrim > 0 ? rawIterations.slice(effectiveTrim) : rawIterations;
+
   const metricDefs = [
     { key: "writeMs", lowerIsBetter: true, useHarmonicMean: false },
     { key: "readMs", lowerIsBetter: true, useHarmonicMean: false },
@@ -321,7 +340,7 @@ export function buildScenarioSummary(
     useHarmonicMean,
     isDifferential = false,
   } of metricDefs) {
-    const values = rawIterations.map((item) => Number(item[key]));
+    const values = evaluatedSlice.map((item) => Number(item[key]));
     metricsSummary[key] = calculateStats(values, 3, {
       lowerIsBetter,
       useHarmonicMean,
@@ -333,9 +352,19 @@ export function buildScenarioSummary(
     scenarioId: scenario.id,
     name: scenario.name,
     description: scenario.description,
+    warmupStrategy: "continuous-recorded-for-eda",
+    stabilizationPauseRemoved: true,
+    preliminarySummary: true,
+    totalIterations: rawIterations.length,
+    targetSteadyStateIterations,
+    trimInitialCount: effectiveTrim,
+    evaluatedIterations: evaluatedSlice.length,
+    iterations: evaluatedSlice.length,
+    summaryNote:
+      effectiveTrim > 0
+        ? `Předběžné statistiky po oříznutí úvodních ${effectiveTrim} iterací. Finální oříznutí zahřívací fáze probíhá v EDA nad file_io_raw_<runtime>.json.`
+        : "Předběžné statistiky nad kompletním nezkráceným záznamem (trimInitialCount = 0). Finální oříznutí zahřívací fáze probíhá až v EDA nad file_io_raw_<runtime>.json.",
     config: scenario.config,
-    warmupIterations,
-    iterations: rawIterations.length,
     checksum: scenarioChecksum,
     checksumHex: `0x${(scenarioChecksum >>> 0).toString(16).padStart(8, "0")}`,
     metrics: metricsSummary,

@@ -21,9 +21,24 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const RUNTIMES = [
-  { key: "node", label: "Node.js", file: "cpu_summary_node.json" },
-  { key: "deno", label: "Deno", file: "cpu_summary_deno.json" },
-  { key: "bun", label: "Bun", file: "cpu_summary_bun.json" },
+  {
+    key: "node",
+    label: "Node.js",
+    file: "cpu_summary_node.json",
+    rawFile: "cpu_raw_node.json",
+  },
+  {
+    key: "deno",
+    label: "Deno",
+    file: "cpu_summary_deno.json",
+    rawFile: "cpu_raw_deno.json",
+  },
+  {
+    key: "bun",
+    label: "Bun",
+    file: "cpu_summary_bun.json",
+    rawFile: "cpu_raw_bun.json",
+  },
 ];
 
 async function loadSummaryIfExists(resultsDir, fileName) {
@@ -59,14 +74,18 @@ function validateMethodologyAndChecksums(loadedRuntimes) {
   const warnings = [];
   const checksumMismatches = [];
   const base = loadedRuntimes[0];
-  const baseN = base.data?.benchmarkConfig?.measuredIterations;
-  const baseWarmup = base.data?.benchmarkConfig?.warmupIterations;
+  const baseN =
+    base.data?.benchmarkConfig?.totalIterations ??
+    base.data?.benchmarkConfig?.measuredIterations;
+  const baseTrim = base.data?.benchmarkConfig?.trimInitialCount ?? 0;
   const basePlatform = base.data?.environment?.platform;
   const baseArch = base.data?.environment?.arch;
 
   for (const rt of loadedRuntimes.slice(1)) {
-    const rtN = rt.data?.benchmarkConfig?.measuredIterations;
-    const rtWarmup = rt.data?.benchmarkConfig?.warmupIterations;
+    const rtN =
+      rt.data?.benchmarkConfig?.totalIterations ??
+      rt.data?.benchmarkConfig?.measuredIterations;
+    const rtTrim = rt.data?.benchmarkConfig?.trimInitialCount ?? 0;
     const rtPlatform = rt.data?.environment?.platform;
     const rtArch = rt.data?.environment?.arch;
 
@@ -79,9 +98,9 @@ function validateMethodologyAndChecksums(loadedRuntimes) {
       );
     }
 
-    if (rtN !== baseN || rtWarmup !== baseWarmup) {
+    if (rtN !== baseN || rtTrim !== baseTrim) {
       warnings.push(
-        `Nekonzistentní počet iterací: ${base.label} (N=${baseN}, Warmup=${baseWarmup}) vs. ${rt.label} (N=${rtN}, Warmup=${rtWarmup}).`,
+        `Nekonzistentní počet iterací: ${base.label} (Celkem=${baseN}, Trim=${baseTrim}) vs. ${rt.label} (Celkem=${rtN}, Trim=${rtTrim}).`,
       );
     }
 
@@ -103,6 +122,20 @@ function validateMethodologyAndChecksums(loadedRuntimes) {
         checksumMismatches.push(
           `Neshoda kontrolního součtu (checksum) u scénáře "${scId}": ${base.label}=${baseSc.checksumHex} (${baseSc.checksum}) vs. ${rt.label}=${rtSc.checksumHex} (${rtSc.checksum})!`,
         );
+      }
+
+      const baseRawIters = base.rawData?.scenarios?.[scId]?.iterations;
+      const rtRawIters = rt.rawData?.scenarios?.[scId]?.iterations;
+      if (Array.isArray(baseRawIters) && Array.isArray(rtRawIters)) {
+        const len = Math.min(baseRawIters.length, rtRawIters.length);
+        for (let k = 0; k < len; k++) {
+          if (baseRawIters[k].checksum !== rtRawIters[k].checksum) {
+            checksumMismatches.push(
+              `Neshoda per-iteration checksumu u scénáře "${scId}" (iterace ${k + 1}): ${base.label}=${baseRawIters[k].checksum} vs. ${rt.label}=${rtRawIters[k].checksum}!`,
+            );
+            break;
+          }
+        }
       }
     }
   }
@@ -251,11 +284,13 @@ async function main() {
 
   for (const rt of RUNTIMES) {
     const data = await loadSummaryIfExists(resultsDir, rt.file);
+    const rawData = await loadSummaryIfExists(resultsDir, rt.rawFile);
     if (data) {
       loadedRuntimes.push({
         ...rt,
         version: data.environment?.version ?? "unknown",
         data,
+        rawData,
       });
     }
   }
@@ -277,11 +312,18 @@ async function main() {
   );
 
   for (const rt of loadedRuntimes) {
+    const cfg = rt.data.benchmarkConfig ?? {};
+    const totalN = cfg.totalIterations ?? cfg.measuredIterations ?? 80;
+    const targetN = cfg.targetSteadyStateIterations ?? 30;
+    const trimK = cfg.trimInitialCount ?? 0;
     const globalHex = rt.data.globalChecksum?.hex ?? "N/A";
     console.log(
-      `  • ${padRight(rt.label, 10)} : ${rt.version} (N = ${rt.data.benchmarkConfig?.measuredIterations ?? 30}, Warmup = ${rt.data.benchmarkConfig?.warmupIterations ?? 50}, Global Checksum = ${globalHex})`,
+      `  • ${padRight(rt.label, 10)} : ${rt.version} (Celkem = ${totalN}, Cíl steady-state = ${targetN}, Trim = ${trimK}, Global Checksum = ${globalHex})`,
     );
   }
+  console.log(
+    "  (Předběžné statistiky nad souvislým záznamem; finální oříznutí náběhu probíhá v EDA nad cpu_raw_<runtime>.json)",
+  );
   console.log("  (★ označuje nejlepší medián p50 v dané disciplíně)");
 
   const { allChecksumsMatch } = validateMethodologyAndChecksums(loadedRuntimes);
@@ -304,7 +346,11 @@ async function main() {
   const unifiedComparison = {
     category: "03-cpu",
     generatedAt: new Date().toISOString(),
+    warmupStrategy: "continuous-recorded-for-eda",
+    stabilizationPauseRemoved: true,
+    preliminarySummary: true,
     allChecksumsVerified: allChecksumsMatch,
+    perIterationChecksumsVerified: allChecksumsMatch,
     environments: {},
     scenarios: {},
   };

@@ -96,8 +96,9 @@ async function parseOptions() {
     } else if (arg === "--skip-build") {
       options.skipBuild = true;
     } else if (
-      arg.startsWith("--warmup=") ||
       arg.startsWith("--iterations=") ||
+      arg.startsWith("--total-iterations=") ||
+      arg.startsWith("--trim-initial=") ||
       arg.startsWith("--scenario=")
     ) {
       options.passthroughArgs.push(arg);
@@ -105,11 +106,13 @@ async function parseOptions() {
   }
 
   if (isQuick) {
-    if (!options.passthroughArgs.some((a) => a.startsWith("--warmup="))) {
-      options.passthroughArgs.push("--warmup=2");
-    }
-    if (!options.passthroughArgs.some((a) => a.startsWith("--iterations="))) {
-      options.passthroughArgs.push("--iterations=5");
+    if (
+      !options.passthroughArgs.some(
+        (a) =>
+          a.startsWith("--iterations=") || a.startsWith("--total-iterations="),
+      )
+    ) {
+      options.passthroughArgs.push("--iterations=6");
     }
   }
 

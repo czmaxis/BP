@@ -8,15 +8,15 @@ Tento přehled obsahuje všechny dostupné příkazy pro spuštění benchmarkov
 
 | Příkaz                    | Popis                                                                                                                               |
 | :------------------------ | :---------------------------------------------------------------------------------------------------------------------------------- |
-| `npm start`               | **Plný běh všech 3 prostředí:** Postupně spustí Node.js, Deno a Bun (10s warmup + 10 × 30s běhů pro 3 endpointy) a porovná výsledky. |
-| `npm run bench:all:quick` | **Rychlý běh všech 3 prostředí:** Spustí Node.js, Deno a Bun v rychlém režimu (1s warmup + 3 × 2s běhy) a vykreslí srovnání.        |
+| `npm start`               | **Plný běh všech 3 prostředí:** Postupně spustí Node.js, Deno a Bun (10 × 45s souvislých běhů s 1s časovou řadou pro 3 endpointy) a porovná výsledky. |
+| `npm run bench:all:quick` | **Rychlý běh všech 3 prostředí:** Spustí Node.js, Deno a Bun v rychlém režimu (3 × 5s běhy s 1s časovou řadou) a vykreslí srovnání. |
 | `npm run compare`         | Samostatné vyhodnocení – načte existující data z `results/` a vykreslí srovnávací tabulku.                                          |
 
 ### Vlastní parametry (přes `--`):
 
 ```bash
-# Vlastní počet souběžných spojení (např. 100), délka běhu a počet iterací:
-npm start -- --connections=100 --duration=30 --iterations=10
+# Vlastní počet souběžných spojení (např. 100), délka běhu a počet běhů:
+npm start -- --connections=100 --duration=45 --runs=10
 
 # Testování pouze jednoho vybraného endpointu (plaintext | json | echo):
 npm run bench:all:quick -- --endpoint=plaintext
@@ -31,11 +31,11 @@ npm run bench:all:quick -- --endpoint=echo
 | Příkaz                     |  Prostředí  | Popis                                                              |
 | :------------------------- | :---------: | :----------------------------------------------------------------- |
 | `npm run bench:node`       | **Node.js** | Plné měření pouze pro Node.js (`node:http`).                       |
-| `npm run bench:node:quick` | **Node.js** | Rychlý test pouze pro Node.js (1s warmup + 3 × 2s běhy).           |
+| `npm run bench:node:quick` | **Node.js** | Rychlý test pouze pro Node.js (3 × 5s běhy s 1s časovou řadou).    |
 | `npm run bench:deno`       |  **Deno**   | Plné měření pouze pro Deno (`Deno.serve`).                         |
-| `npm run bench:deno:quick` |  **Deno**   | Rychlý test pouze pro Deno (1s warmup + 3 × 2s běhy).              |
+| `npm run bench:deno:quick` |  **Deno**   | Rychlý test pouze pro Deno (3 × 5s běhy s 1s časovou řadou).       |
 | `npm run bench:bun`        |   **Bun**   | Plné měření pouze pro Bun (`Bun.serve`).                           |
-| `npm run bench:bun:quick`  |   **Bun**   | Rychlý test pouze pro Bun (1s warmup + 3 × 2s běhy).               |
+| `npm run bench:bun:quick`  |   **Bun**   | Rychlý test pouze pro Bun (3 × 5s běhy s 1s časovou řadou).        |
 | `npm run clean:results`    |   _Úklid_   | Smaže složku `results/` s naměřenými daty.                         |
 
 ---
