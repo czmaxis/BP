@@ -52,6 +52,11 @@ const HEADERS_JSON = {
 
 const ac = new AbortController();
 
+if (Deno.build.os !== "windows") {
+  Deno.addSignalListener("SIGTERM", () => ac.abort());
+}
+Deno.addSignalListener("SIGINT", () => ac.abort());
+
 Deno.serve(
   {
     hostname: host,

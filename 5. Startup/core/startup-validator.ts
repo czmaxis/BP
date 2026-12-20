@@ -1,5 +1,5 @@
 /**
- * Sdílený TypeScript modul č. 2 pro Variantu B (Reálný modulární start – 05-startup).
+ * Sdílený TypeScript modul č. 2 pro Variantu C (Reálný modulární start s nativním TypeScriptem .ts – 05-startup).
  * Importuje typové definice a regulární výrazy ze `startup-schema.ts`, parsuje a validuje
  * konfigurační manifest Serverless/CLI služby a vrací deterministický výstupní řetězec.
  */

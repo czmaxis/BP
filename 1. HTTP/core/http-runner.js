@@ -2,20 +2,30 @@
  * Orchestrátor a metodika měření pro Kategorii 1: Výkon HTTP serveru (01-http).
  *
  * Zajišťuje:
- * 1. Spuštění testovaného HTTP serveru (Node.js, Deno, Bun) v samostatném OS podprocesu.
+ * 1. Spuštění čerstvého procesu (příp. kontejneru) testovaného HTTP serveru (Node.js, Deno, Bun)
+ *    před každým jednotlivým během (`fresh-process-per-run`) a jeho korektní ukončení s kontrolou uvolnění portu.
  * 2. Souvislé 45s zátěžové běhy (N = 10) z odděleného klientského procesu bez zahazovaného warmupu
- *    a bez umělých stabilizačních pauz, se záznamem 1sekundové časové řady (`timeSeries`) od 1. sekundy pro EDA.
+ *    a bez umělých stabilizačních pauz, se záznamem 1sekundové časové řady (`timeSeries`)
+ *    a bezalokačních sekundových histogramů latencí (`latencyHistogram`) od 1. sekundy pro EDA.
  * 3. Sběr RSS paměti striktně mimo měřenou zátěž přes endpoint GET /metrics (nulový Observer Effect).
- * 4. Výpočet předběžných souhrnných statistik (aritmetický průměr pro RPS/MB/s, medián p50, IQR, p95, p99, σ)
+ * 4. Výpočet předběžných souhrnných statistik (aritmetický průměr pro RPS/MB/s, přesné sloučení
+ *    sekundových histogramů při volitelném ořezu `trimInitialCount`, medián p50, IQR, p95, p99, σ)
  *    a export do results/http_raw_<runtime>.json a results/http_summary_<runtime>.json.
  */
 
 import { spawn } from "node:child_process";
 import http from "node:http";
+import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { exportBenchmarkResults, fileExists } from "./fs-helper.js";
 import { ECHO_REQUEST_BODY } from "./http-data.js";
+import {
+  decodeSparseLatencyHistogramInto,
+  HISTOGRAM_BUCKET_COUNT,
+  LATENCY_HISTOGRAM_SCHEMA,
+  summarizeLatencyHistogram,
+} from "./http-load-client.js";
 import { logInfo, logSection } from "./logger.js";
 import { resolveBinary, runExternalCommand } from "./process.js";
 import { bytesToMB, calculateStats, round } from "./stats.js";
@@ -119,6 +129,36 @@ export async function startHttpServerProcess({
   throw new Error(
     `Timeout (${startupTimeoutMs} ms) při čekání na start HTTP serveru (${runtimeKey}) na http://${host}:${port}.\n${stderrLog}`,
   );
+}
+
+/**
+ * Vyčká, dokud nebude TCP port na daném hostiteli uvolněn po ukončení předchozí instance serveru.
+ */
+export async function waitForPortClosed(host, port, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    const isOpen = await new Promise((resolve) => {
+      const socket = new net.Socket();
+      socket.setTimeout(250);
+      socket.once("connect", () => {
+        socket.destroy();
+        resolve(true);
+      });
+      socket.once("timeout", () => {
+        socket.destroy();
+        resolve(false);
+      });
+      socket.once("error", () => {
+        socket.destroy();
+        resolve(false);
+      });
+      socket.connect(port, host);
+    });
+
+    if (!isOpen) return;
+    await new Promise((r) => setTimeout(r, 50));
+  }
 }
 
 /**
@@ -349,6 +389,7 @@ export async function executeExternalLoadRun({
  */
 export function computeHttpIterationMetrics({
   iterationIndex,
+  serverPid = null,
   elapsedSinceStartMs,
   loadResult,
   rssBeforeBytes,
@@ -359,6 +400,7 @@ export function computeHttpIterationMetrics({
   return {
     run: iterationIndex,
     iteration: iterationIndex,
+    serverPid,
     elapsedSinceStartMs: round(elapsedSinceStartMs, 3),
     durationSec: loadResult.durationSec,
     sampleIntervalSec: loadResult.sampleIntervalSec ?? 1,
@@ -390,10 +432,12 @@ export function computeHttpIterationMetrics({
 
 /**
  * Pokud je v konfiguraci zadán nenulový offset `trimInitialCount` (počet úvodních sekund k oříznutí),
- * přepočítá metriky daného běhu ze zbývajících 1s tiků v `timeSeries`. Při výchozím `trimInitialCount = 0`
+ * sloučí sekundové histogramy latencí (`latencyHistogram`) a přesné součtové momenty zbývajících
+ * tiků v `timeSeries` a vypočítá matematicky exaktní percentily p50, p95, p99, průměr a σ
+ * (bez nepřesného průměrování sekundových percentilů). Při výchozím `trimInitialCount = 0`
  * vrací kompletní nezkrácený běh.
  */
-function projectRunWithOptionalTrim(runItem, trimInitialSeconds = 0) {
+export function projectRunWithOptionalTrim(runItem, trimInitialSeconds = 0) {
   if (
     !trimInitialSeconds ||
     trimInitialSeconds <= 0 ||
@@ -405,9 +449,83 @@ function projectRunWithOptionalTrim(runItem, trimInitialSeconds = 0) {
 
   const keptTicks = runItem.timeSeries.slice(trimInitialSeconds);
   const sampleInterval = runItem.sampleIntervalSec ?? 1;
-  const durationSec = keptTicks.length * sampleInterval;
+  const trimmedPrefixEndMs =
+    runItem.timeSeries[trimInitialSeconds - 1]?.elapsedSinceStartMs ??
+    trimInitialSeconds * sampleInterval * 1000;
+  const lastTickEndMs =
+    keptTicks[keptTicks.length - 1]?.elapsedSinceStartMs ??
+    trimmedPrefixEndMs + keptTicks.length * sampleInterval * 1000;
+  const durationSec = Math.max(
+    0.001,
+    (lastTickEndMs - trimmedPrefixEndMs) / 1000,
+  );
+
   const totalRequests = keptTicks.reduce((acc, t) => acc + t.requests, 0);
   const totalBytes = keptTicks.reduce((acc, t) => acc + t.bytes, 0);
+
+  const mergedHist = new Uint32Array(HISTOGRAM_BUCKET_COUNT);
+  let histSamples = 0;
+  let sumMs = 0;
+  let sumSqMs2 = 0;
+  let hasExactMoments = true;
+  let exactMin = Number.POSITIVE_INFINITY;
+  let exactMax = 0;
+
+  for (const t of keptTicks) {
+    if (t.requests <= 0) continue;
+    if (typeof t.latencyHistogram === "string" && t.latencyHistogram.length > 0) {
+      histSamples += decodeSparseLatencyHistogramInto(
+        t.latencyHistogram,
+        mergedHist,
+      );
+    }
+    if (
+      typeof t.latencySumMs === "number" &&
+      typeof t.latencySumSqMs2 === "number"
+    ) {
+      sumMs += t.latencySumMs;
+      sumSqMs2 += t.latencySumSqMs2;
+    } else {
+      hasExactMoments = false;
+    }
+    if (
+      typeof t.latencyMinMs === "number" &&
+      t.latencyMinMs >= 0 &&
+      t.latencyMinMs < exactMin
+    ) {
+      exactMin = t.latencyMinMs;
+    }
+    if (typeof t.latencyMaxMs === "number" && t.latencyMaxMs > exactMax) {
+      exactMax = t.latencyMaxMs;
+    }
+  }
+
+  if (histSamples > 0) {
+    const exactLat = summarizeLatencyHistogram(mergedHist, {
+      count: histSamples,
+      sum: hasExactMoments ? sumMs : undefined,
+      sumSq: hasExactMoments ? sumSqMs2 : undefined,
+      min: Number.isFinite(exactMin) ? exactMin : undefined,
+      max: exactMax > 0 ? exactMax : undefined,
+    });
+
+    return {
+      ...runItem,
+      durationSec: round(durationSec, 3),
+      totalRequests,
+      rps: round(totalRequests / durationSec, 2),
+      throughputMBps: round(bytesToMB(totalBytes) / durationSec, 3),
+      latencyMinMs: exactLat.min,
+      latencyP50Ms: exactLat.p50,
+      latencyP95Ms: exactLat.p95,
+      latencyP99Ms: exactLat.p99,
+      latencyMaxMs: exactLat.max,
+      latencyMeanMs: exactLat.mean,
+      latencyStdDevMs: exactLat.stdDev,
+    };
+  }
+
+  // Záložní cesta pro případná externí/starší data bez sekundových histogramů
   const activeTicks = keptTicks.filter((t) => t.requests > 0);
   const avgTickMetric = (key) =>
     activeTicks.length > 0
@@ -417,6 +535,7 @@ function projectRunWithOptionalTrim(runItem, trimInitialSeconds = 0) {
 
   return {
     ...runItem,
+    durationSec: round(durationSec, 3),
     totalRequests,
     rps: round(totalRequests / durationSec, 2),
     throughputMBps: round(bytesToMB(totalBytes) / durationSec, 3),
@@ -488,6 +607,7 @@ export function buildHttpScenarioSummary(
     name: endpointDef.name,
     description: endpointDef.description,
     warmupStrategy: "continuous-recorded-for-eda",
+    serverLifecycle: "fresh-process-per-run",
     stabilizationPauseRemoved: true,
     preliminarySummary: true,
     trimInitialCount,
@@ -592,51 +712,66 @@ export async function runHttpBenchmarkForRuntime({
     `BENCHMARK KATEGORIE 1: VÝKON HTTP SERVERU (${runtimeTarget.label.toUpperCase()})`,
   );
   logInfo(
-    `Spouštím server podproces: ${runtimeTarget.command} ${runtimeTarget.args.join(" ")}`,
+    `Konfigurace zátěže (souvislý záznam pro EDA, čerstvý proces serveru pro každý běh): Nástroj = ${loadTool.type}, Spojení = ${httpConfig.connections}, Běhy = ${runsCount} × ${durationSeconds}s (cíl steady-state: ${targetSteadyStateSeconds}s, vzorkování: ${sampleIntervalSeconds}s)`,
   );
 
-  const { child, initialMetrics } = await startHttpServerProcess({
-    runtimeKey: runtimeTarget.key,
-    command: runtimeTarget.command,
-    args: runtimeTarget.args,
-    cwd: projectRoot,
-    host,
-    port,
-  });
-
-  const environment = initialMetrics.environment;
-  logInfo(
-    `Server naslouchá na http://${host}:${port} (PID: ${initialMetrics.pid}, Verze: ${environment.version}, Počáteční RSS: ${initialMetrics.rssMB} MB)`,
-  );
-  logInfo(
-    `Konfigurace zátěže (souvislý záznam pro EDA): Nástroj = ${loadTool.type}, Spojení = ${httpConfig.connections}, Běhy = ${runsCount} × ${durationSeconds}s (cíl steady-state: ${targetSteadyStateSeconds}s, vzorkování: ${sampleIntervalSeconds}s)`,
-  );
-
+  let environment = null;
   const allRawScenarios = {};
   const allSummaryScenarios = {};
 
-  try {
-    const endpointKeys = Object.keys(httpConfig.endpoints);
-    for (let eIdx = 0; eIdx < endpointKeys.length; eIdx++) {
-      const epKey = endpointKeys[eIdx];
-      const epDef = httpConfig.endpoints[epKey];
-      if (!epDef.enabled) continue;
+  const endpointKeys = Object.keys(httpConfig.endpoints);
+  for (let eIdx = 0; eIdx < endpointKeys.length; eIdx++) {
+    const epKey = endpointKeys[eIdx];
+    const epDef = httpConfig.endpoints[epKey];
+    if (!epDef.enabled) continue;
 
-      const targetUrl = `http://${host}:${port}${epDef.path}`;
-      const bodyPayload = epDef.method === "POST" ? ECHO_REQUEST_BODY : null;
+    const targetUrl = `http://${host}:${port}${epDef.path}`;
+    const bodyPayload = epDef.method === "POST" ? ECHO_REQUEST_BODY : null;
 
-      logSection(epDef.name);
-      logInfo(`Endpoint: ${epDef.method} ${targetUrl}`);
-      logInfo(
-        `Metodika: ${runsCount} souvislých běhů × ${durationSeconds} s (${httpConfig.connections} spojení, záznam od 1. sekundy po ${sampleIntervalSeconds} s pro EDA, bez odděleného warmupu)`,
-      );
+    logSection(epDef.name);
+    logInfo(`Endpoint: ${epDef.method} ${targetUrl}`);
+    logInfo(
+      `Metodika: ${runsCount} samostatných běhů × ${durationSeconds} s s čerstvým restartem serveru před každým během (${httpConfig.connections} spojení, záznam od 1. sekundy po ${sampleIntervalSeconds} s se sekundovými histogramy pro EDA)`,
+    );
 
-      const rawResults = [];
-      const scenarioStartPerf = performance.now();
+    const rawResults = [];
+    const scenarioStartPerf = performance.now();
 
-      for (let i = 1; i <= runsCount; i++) {
-        // Snímání RSS těsně před zátěží mimo měřené okno (nulový Observer Effect)
-        const beforeMetrics = await fetchServerMetrics(host, port);
+    for (let i = 1; i <= runsCount; i++) {
+      const runMeta = {
+        endpointId: epDef.id,
+        endpointKey: epKey,
+        runIndex: i,
+      };
+
+      if (typeof runtimeTarget.beforeStartRun === "function") {
+        await runtimeTarget.beforeStartRun(runMeta);
+      }
+
+      const launchSpec =
+        typeof runtimeTarget.buildLaunchSpec === "function"
+          ? runtimeTarget.buildLaunchSpec(runMeta)
+          : { command: runtimeTarget.command, args: runtimeTarget.args };
+
+      const { child, initialMetrics } = await startHttpServerProcess({
+        runtimeKey: runtimeTarget.key,
+        command: launchSpec.command,
+        args: launchSpec.args,
+        cwd: projectRoot,
+        host,
+        port,
+      });
+
+      if (!environment) {
+        environment = initialMetrics.environment;
+        logInfo(
+          `Detekováno prostředí: ${runtimeTarget.label} ${environment.version} | CPU: ${environment.cpuModel} (${environment.cpuCores} jader) | RAM: ${environment.totalMemoryMB} MB`,
+        );
+      }
+
+      try {
+        // Snímání čisté výchozí RSS těsně před zahájením zátěže (čerstvý proces, 0 požadavků)
+        const beforeMetrics = initialMetrics;
 
         const loadResult = await executeExternalLoadRun({
           loadTool,
@@ -657,6 +792,7 @@ export async function runHttpBenchmarkForRuntime({
 
         const iterMetrics = computeHttpIterationMetrics({
           iterationIndex: i,
+          serverPid: initialMetrics.pid,
           elapsedSinceStartMs,
           loadResult,
           rssBeforeBytes: beforeMetrics.rssBytes,
@@ -665,42 +801,51 @@ export async function runHttpBenchmarkForRuntime({
 
         rawResults.push(iterMetrics);
         logHttpIteration(i, runsCount, iterMetrics);
+      } finally {
+        await stopHttpServerProcess(child);
+        if (typeof runtimeTarget.afterStopRun === "function") {
+          await runtimeTarget.afterStopRun(runMeta);
+        }
+        await waitForPortClosed(host, port);
       }
-
-      const summary = buildHttpScenarioSummary(epDef, rawResults, {
-        ...httpConfig,
-        runs: runsCount,
-        durationSeconds,
-        targetSteadyStateSeconds,
-        sampleIntervalSeconds,
-        trimInitialCount,
-      });
-      logHttpScenarioSummary(epDef.name, summary);
-
-      allRawScenarios[epDef.id] = {
-        scenarioId: epDef.id,
-        name: epDef.name,
-        warmupStrategy: "continuous-recorded-for-eda",
-        stabilizationPauseRemoved: true,
-        config: summary.config,
-        runs: runsCount,
-        measuredIterations: runsCount,
-        durationSeconds,
-        targetSteadyStateSeconds,
-        sampleIntervalSeconds,
-        iterations: rawResults,
-      };
-      allSummaryScenarios[epDef.id] = summary;
     }
-  } finally {
-    logInfo(
-      `Ukončuji HTTP server (${runtimeTarget.label}, PID: ${initialMetrics.pid})...`,
+
+    const summary = buildHttpScenarioSummary(epDef, rawResults, {
+      ...httpConfig,
+      runs: runsCount,
+      durationSeconds,
+      targetSteadyStateSeconds,
+      sampleIntervalSeconds,
+      trimInitialCount,
+    });
+    logHttpScenarioSummary(epDef.name, summary);
+
+    allRawScenarios[epDef.id] = {
+      scenarioId: epDef.id,
+      name: epDef.name,
+      warmupStrategy: "continuous-recorded-for-eda",
+      serverLifecycle: "fresh-process-per-run",
+      stabilizationPauseRemoved: true,
+      config: summary.config,
+      runs: runsCount,
+      measuredIterations: runsCount,
+      durationSeconds,
+      targetSteadyStateSeconds,
+      sampleIntervalSeconds,
+      iterations: rawResults,
+    };
+    allSummaryScenarios[epDef.id] = summary;
+  }
+
+  if (!environment) {
+    throw new Error(
+      `Nebyl spuštěn žádný povolený HTTP endpoint pro prostředí ${runtimeTarget.label}.`,
     );
-    await stopHttpServerProcess(child);
   }
 
   const benchmarkConfigSummary = {
     warmupStrategy: "continuous-recorded-for-eda",
+    serverLifecycle: "fresh-process-per-run",
     stabilizationPauseRemoved: true,
     preliminarySummary: true,
     trimInitialCount,
@@ -712,6 +857,7 @@ export async function runHttpBenchmarkForRuntime({
     sampleIntervalSeconds,
     connections: httpConfig.connections,
     loadTool: loadTool.type,
+    latencyHistogramSchema: LATENCY_HISTOGRAM_SCHEMA,
   };
 
   const { savedRawPath, savedSummaryPath } = await exportBenchmarkResults({

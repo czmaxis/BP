@@ -64,7 +64,8 @@ function formatNum(val, decimals = 2) {
 
 /**
  * Zkontroluje, zda všechna načtená prostředí běžela se stejnou konfigurací
- * (počet měřených iterací N, warmup iterace a parametry scénářů).
+ * (celkový počet zaznamenaných iterací, případný offset trimInitialCount a parametry scénářů)
+ * a ověří bitovou shodu globálních i per-iteration kontrolních součtů (`checksum`).
  */
 function validateMethodologyAndChecksums(loadedRuntimes) {
   if (loadedRuntimes.length < 2) {

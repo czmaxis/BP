@@ -3,19 +3,20 @@
  *
  * Postup:
  * 1. Zjistí dostupnost binárek Node.js, Deno, Bun a zátěžového generátoru (autocannon / wrk / builtin).
- * 2. Sekvenčně pro každé prostředí (Node.js -> Deno -> Bun):
- *    - Spustí příslušný HTTP server jako izolovaný podproces na dedikovaném portu.
- *    - Provede N=10 souvislých 45s zátěžových běhů (se záznamem 1s časové řady od 1. sekundy pro EDA) pro:
+ * 2. Sekvenčně pro každé prostředí (Node.js -> Deno -> Bun) a každý ze tří endpointů:
  *      a) GET /plaintext
  *      b) GET /json
  *      c) POST /echo
- *    - Před a po každém běhu vyčte RSS paměť přes /metrics (mimo měřenou zátěž -> 0% Observer Effect).
- *    - Korektně ukončí proces HTTP serveru (SIGTERM/SIGKILL) a vyčká na uvolnění portu.
+ *    - Provede N=10 samostatných 45s zátěžových běhů se záznamem 1s časové řady a sekundových
+ *      histogramů latencí (`latencyHistogram`) od 1. sekundy pro EDA.
+ *    - Před každým jednotlivým během nastartuje čerstvý izolovaný proces HTTP serveru (`fresh-process-per-run`),
+ *      před a po běhu vyčte RSS paměť přes /metrics (mimo měřenou zátěž -> 0% Observer Effect)
+ *      a po běhu server korektně ukončí (SIGTERM/SIGKILL) s kontrolou uvolnění portu.
  * 3. Po dokončení všech tří prostředí automaticky spustí compare.js pro vykreslení
  *    křížové srovnávací tabulky a uložení results/http_comparison.json.
  *
  * Podporuje přepínače:
- *   --quick --runs=N --iterations=N --duration=S --sample-interval=S --connections=C --endpoint=plaintext|json|echo
+ *   --quick --runs=N --iterations=N --duration=S --sample-interval=S --trim-initial=S --connections=C --endpoint=plaintext|json|echo
  */
 
 import os from "node:os";
@@ -105,7 +106,7 @@ async function main() {
       runtimeTarget: target,
       httpConfig: {
         ...config.http,
-        // Každé prostředí může běžet na stejném portu po uvolnění, nebo posunutém při TIME_WAIT
+        // Každý běh používá konfigurovaný port (uvolnění je hlídáno přes waitForPortClosed)
         port: basePort,
       },
       loadTool,

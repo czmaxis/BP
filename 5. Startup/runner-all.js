@@ -4,12 +4,12 @@
  * Postup:
  * 1. Zjistí dostupnost binárek Node.js, Deno a Bun.
  * 2. Sekvenčně změří dobu spuštění (3× warmup + N = 100 měřených studených startů)
- *    pro obě varianty (A: minimal, B: realistic) ve všech třech prostředích.
+ *    pro všechny tři varianty (A: minimal .mjs, B: realistic .mjs, C: realistic-ts .ts) ve všech třech prostředích.
  * 3. Po dokončení automaticky spustí compare.js pro vykreslení srovnávací tabulky
  *    a uložení results/startup_comparison.json.
  *
  * Podporuje přepínače:
- *   --warmup=N --iterations=N --scenario=minimal|realistic --quick
+ *   --warmup=N --iterations=N --scenario=minimal|realistic|realistic-ts --quick
  */
 
 import os from "node:os";

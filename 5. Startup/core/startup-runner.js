@@ -425,8 +425,8 @@ export async function executeStartupScenario({
 }
 
 /**
- * Spustí kompletní sadu Startup testů (Varianta A: minimal, Varianta B: realistic)
- * pro jedno vybrané běhové prostředí a uloží výsledky do `results/`.
+ * Spustí kompletní sadu Startup testů (Varianta A: minimal .mjs, Varianta B: realistic .mjs,
+ * Varianta C: realistic-ts .ts) pro jedno vybrané běhové prostředí a uloží výsledky do `results/`.
  */
 export async function runStartupBenchmarkForRuntime({
   runtimeKey,

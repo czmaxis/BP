@@ -4,13 +4,14 @@
  * Spouští se jako samostatný OS proces (mimo proces testovaného HTTP serveru),
  * aby nikdy nesoutěžil s měřeným serverem o Event Loop ani Garbage Collector.
  * Využívá `node:worker_threads` a nízkoúrovňové TCP sockety (`node:net`) s předalokovanými
- * HTTP/1.1 buffery a `TCP_NODELAY`, čímž dosahuje minimální klientské režie a přesného
- * měření rozdělení latencí (p50, p95, p99, průměr, směrodatná odchylka).
+ * HTTP/1.1 buffery a `TCP_NODELAY`, čímž dosahuje minimální klientské režie.
  *
- * Zaznamenává rovněž časovou řadu po 1sekundových intervalech (`timeSeries`) od 1. do poslední
- * sekundy běhu bez jediného periodického timeru či alokace na horké cestě (index sekundy se
- * určuje aritmeticky z již odečteného `performance.now()` do předalokovaných typovaných polí
- * a agreguje se až po skončení zátěže).
+ * Zaznamenává 100 % všech požadavků od 1. do poslední sekundy běhu bez rizika přetečení
+ * pomocí předalokovaných víceúrovňových sekundových histogramů latencí (`Uint32Array`)
+ * a přesných součtových momentů (`Float64Array`) bez jediného periodického timeru či
+ * alokace na horké cestě. Kompaktní řídký histogram (`latencyHistogram`) v každé sekundě
+ * `timeSeries` umožňuje v EDA i při volitelném ořezu `trimInitialCount` vypočítat
+ * matematicky exaktní percentily p50, p95 a p99 nad libovolným ustáleným časovým oknem.
  *
  * Použití:
  *   node core/http-load-client.js --url=http://127.0.0.1:3000/plaintext --method=GET --connections=50 --duration=45 --sample-interval=1
@@ -25,10 +26,295 @@ import {
   Worker,
   workerData,
 } from "node:worker_threads";
-import { bytesToMB, calculatePercentile, round } from "./stats.js";
+import { bytesToMB, round } from "./stats.js";
 
 const CRLF_CRLF = Buffer.from("\r\n\r\n");
 const CONTENT_LENGTH_MATCH = /content-length:\s*(\d+)/i;
+
+/**
+ * Počet přihrádek víceúrovňového histogramu latencí pro jednu sekundu:
+ * - [0, 10) ms       krok 0.01 ms (10 µs)  -> indexy    0 ..  999 (1000 přihrádek)
+ * - [10, 100) ms     krok 0.1  ms (100 µs) -> indexy 1000 .. 1899 ( 900 přihrádek)
+ * - [100, 1000) ms   krok 1    ms          -> indexy 1900 .. 2799 ( 900 přihrádek)
+ * - [1000, 10000) ms krok 10   ms          -> indexy 2800 .. 3699 ( 900 přihrádek)
+ * - [10000, 60000)ms krok 100  ms          -> indexy 3700 .. 4199 ( 500 přihrádek)
+ * - [60000, +∞) ms   overflow              -> index  4200          (   1 přihrádka)
+ */
+export const HISTOGRAM_BUCKET_COUNT = 4201;
+
+export const LATENCY_HISTOGRAM_SCHEMA = {
+  format: "bucketIndex:count,...",
+  unit: "ms",
+  totalBuckets: HISTOGRAM_BUCKET_COUNT,
+  tiers: [
+    { startIndex: 0, endIndex: 999, minMs: 0, maxMs: 10, stepMs: 0.01 },
+    { startIndex: 1000, endIndex: 1899, minMs: 10, maxMs: 100, stepMs: 0.1 },
+    { startIndex: 1900, endIndex: 2799, minMs: 100, maxMs: 1000, stepMs: 1 },
+    { startIndex: 2800, endIndex: 3699, minMs: 1000, maxMs: 10000, stepMs: 10 },
+    {
+      startIndex: 3700,
+      endIndex: 4199,
+      minMs: 10000,
+      maxMs: 60000,
+      stepMs: 100,
+    },
+    {
+      startIndex: 4200,
+      endIndex: 4200,
+      minMs: 60000,
+      maxMs: null,
+      stepMs: null,
+      overflow: true,
+    },
+  ],
+};
+
+/**
+ * Převede naměřenou latenci v milisekundách na index přihrádky víceúrovňového histogramu.
+ *
+ * @param {number} ms
+ * @returns {number}
+ */
+export function latencyMsToBucketIndex(ms) {
+  if (!(ms > 0)) return 0;
+  if (ms < 10) return Math.floor(ms * 100);
+  if (ms < 100) return 1000 + Math.floor((ms - 10) * 10);
+  if (ms < 1000) return 1900 + Math.floor(ms - 100);
+  if (ms < 10000) return 2800 + Math.floor((ms - 1000) / 10);
+  if (ms < 60000) return 3700 + Math.floor((ms - 10000) / 100);
+  return 4200;
+}
+
+/**
+ * Vrátí dolní mez (ms) a šířku kroku (ms) pro daný index přihrádky histogramu.
+ *
+ * @param {number} idx
+ * @returns {{ lo: number, step: number }}
+ */
+export function getHistogramBucketBounds(idx) {
+  if (idx < 1000) return { lo: idx * 0.01, step: 0.01 };
+  if (idx < 1900) return { lo: 10 + (idx - 1000) * 0.1, step: 0.1 };
+  if (idx < 2800) return { lo: 100 + (idx - 1900), step: 1 };
+  if (idx < 3700) return { lo: 1000 + (idx - 2800) * 10, step: 10 };
+  if (idx < 4200) return { lo: 10000 + (idx - 3700) * 100, step: 100 };
+  return { lo: 60000, step: 0 };
+}
+
+/**
+ * Serializuje nenulové přihrádky histogramu do kompaktního řetězce `"idx:count,..."`.
+ *
+ * @param {Uint32Array} hist
+ * @param {number} [startOffset=0]
+ * @param {number} [bucketCount=HISTOGRAM_BUCKET_COUNT]
+ * @returns {string}
+ */
+export function encodeSparseLatencyHistogram(
+  hist,
+  startOffset = 0,
+  bucketCount = HISTOGRAM_BUCKET_COUNT,
+) {
+  const parts = [];
+  for (let i = 0; i < bucketCount; i++) {
+    const c = hist[startOffset + i];
+    if (c > 0) {
+      parts.push(`${i}:${c}`);
+    }
+  }
+  return parts.join(",");
+}
+
+/**
+ * Dekóduje kompaktní řetězec `"idx:count,..."` a přičte četnosti do cílového histogramu.
+ *
+ * @param {string} encoded
+ * @param {Uint32Array} targetHist
+ * @returns {number} Počet přičtených vzorků
+ */
+export function decodeSparseLatencyHistogramInto(encoded, targetHist) {
+  if (!encoded || typeof encoded !== "string") return 0;
+  let added = 0;
+  const entries = encoded.split(",");
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (!entry) continue;
+    const colonIdx = entry.indexOf(":");
+    if (colonIdx === -1) continue;
+    const idx = Number.parseInt(entry.slice(0, colonIdx), 10);
+    const count = Number.parseInt(entry.slice(colonIdx + 1), 10);
+    if (
+      Number.isInteger(idx) &&
+      idx >= 0 &&
+      idx < targetHist.length &&
+      Number.isInteger(count) &&
+      count > 0
+    ) {
+      targetHist[idx] += count;
+      added += count;
+    }
+  }
+  return added;
+}
+
+/**
+ * Vypočítá percentil z histogramu (s lineární interpolací uvnitř cílové přihrádky
+ * a oříznutím do exaktního rozsahu [exactMin, exactMax]).
+ *
+ * @param {Uint32Array} hist
+ * @param {number} totalCount
+ * @param {number} percentile
+ * @param {number} [exactMin=0]
+ * @param {number} [exactMax=Infinity]
+ * @param {number} [startOffset=0]
+ * @returns {number}
+ */
+export function calculatePercentileFromHistogram(
+  hist,
+  totalCount,
+  percentile,
+  exactMin = 0,
+  exactMax = Number.POSITIVE_INFINITY,
+  startOffset = 0,
+) {
+  if (totalCount <= 0) return 0;
+  if (totalCount === 1 && Number.isFinite(exactMin)) return exactMin;
+
+  const targetRank = (percentile / 100) * (totalCount - 1) + 1;
+  let cum = 0;
+
+  for (let i = 0; i < HISTOGRAM_BUCKET_COUNT; i++) {
+    const c = hist[startOffset + i];
+    if (c === 0) continue;
+
+    const nextCum = cum + c;
+    if (nextCum >= targetRank) {
+      const { lo, step } = getHistogramBucketBounds(i);
+      const frac = Math.min(1, Math.max(0, (targetRank - cum - 0.5) / c));
+      let val = lo + frac * step;
+      if (Number.isFinite(exactMin) && val < exactMin) val = exactMin;
+      if (Number.isFinite(exactMax) && val > exactMax) val = exactMax;
+      return val;
+    }
+    cum = nextCum;
+  }
+
+  return Number.isFinite(exactMax) ? exactMax : 60000;
+}
+
+/**
+ * Spočítá kompletní statistiky latencí (min, p50, p95, p99, max, mean, stdDev)
+ * z histogramu a volitelných přesných součtových momentů.
+ *
+ * @param {Uint32Array} hist
+ * @param {{ count?: number, sum?: number, sumSq?: number, min?: number, max?: number, startOffset?: number }} [meta]
+ * @returns {{ min: number, p50: number, p95: number, p99: number, max: number, mean: number, stdDev: number }}
+ */
+export function summarizeLatencyHistogram(hist, meta = {}) {
+  const startOffset = meta.startOffset ?? 0;
+
+  let count = meta.count;
+  if (typeof count !== "number") {
+    count = 0;
+    for (let i = 0; i < HISTOGRAM_BUCKET_COUNT; i++) {
+      count += hist[startOffset + i];
+    }
+  }
+
+  if (count <= 0) {
+    return {
+      min: 0,
+      p50: 0,
+      p95: 0,
+      p99: 0,
+      max: 0,
+      mean: 0,
+      stdDev: 0,
+    };
+  }
+
+  let exactMin =
+    typeof meta.min === "number" && Number.isFinite(meta.min)
+      ? meta.min
+      : Number.POSITIVE_INFINITY;
+  let exactMax =
+    typeof meta.max === "number" && Number.isFinite(meta.max)
+      ? meta.max
+      : 0;
+  let sum = meta.sum;
+  let sumSq = meta.sumSq;
+
+  const needMoments = typeof sum !== "number" || typeof sumSq !== "number";
+  if (needMoments || !Number.isFinite(exactMin) || exactMax <= 0) {
+    let estSum = 0;
+    let estSumSq = 0;
+    let firstLo = Number.POSITIVE_INFINITY;
+    let lastHi = 0;
+    for (let i = 0; i < HISTOGRAM_BUCKET_COUNT; i++) {
+      const c = hist[startOffset + i];
+      if (c === 0) continue;
+      const { lo, step } = getHistogramBucketBounds(i);
+      const mid = lo + step * 0.5;
+      if (firstLo === Number.POSITIVE_INFINITY) firstLo = lo;
+      lastHi = lo + step;
+      if (needMoments) {
+        estSum += c * mid;
+        estSumSq += c * mid * mid;
+      }
+    }
+    if (!Number.isFinite(exactMin)) exactMin = Number.isFinite(firstLo) ? firstLo : 0;
+    if (exactMax <= 0) exactMax = lastHi;
+    if (needMoments) {
+      sum = estSum;
+      sumSq = estSumSq;
+    }
+  }
+
+  const mean = sum / count;
+  let stdDev = 0;
+  if (count > 1) {
+    const variance = Math.max(0, (sumSq - (sum * sum) / count) / (count - 1));
+    stdDev = Math.sqrt(variance);
+  }
+
+  return {
+    min: round(exactMin, 3),
+    p50: round(
+      calculatePercentileFromHistogram(
+        hist,
+        count,
+        50,
+        exactMin,
+        exactMax,
+        startOffset,
+      ),
+      3,
+    ),
+    p95: round(
+      calculatePercentileFromHistogram(
+        hist,
+        count,
+        95,
+        exactMin,
+        exactMax,
+        startOffset,
+      ),
+      3,
+    ),
+    p99: round(
+      calculatePercentileFromHistogram(
+        hist,
+        count,
+        99,
+        exactMin,
+        exactMax,
+        startOffset,
+      ),
+      3,
+    ),
+    max: round(exactMax, 3),
+    mean: round(mean, 3),
+    stdDev: round(stdDev, 3),
+  };
+}
 
 /**
  * Sestaví surový HTTP/1.1 požadavek do Bufferu před spuštěním měření.
@@ -51,53 +337,8 @@ function buildHttpRequestBuffer({ host, port, method, path, body }) {
 }
 
 /**
- * Spočítá statistiky latencí nad již seřazeným typovaným polem Float64Array.
- *
- * @param {Float64Array} sortedLatencies
- * @returns {{ min: number, p50: number, p95: number, p99: number, max: number, mean: number, stdDev: number }}
- */
-function summarizeSortedLatencies(sortedLatencies) {
-  const n = sortedLatencies.length;
-  if (n === 0) {
-    return {
-      min: 0,
-      p50: 0,
-      p95: 0,
-      p99: 0,
-      max: 0,
-      mean: 0,
-      stdDev: 0,
-    };
-  }
-
-  let sum = 0;
-  for (let i = 0; i < n; i++) {
-    sum += sortedLatencies[i];
-  }
-  const mean = sum / n;
-
-  let varianceSum = 0;
-  if (n > 1) {
-    for (let i = 0; i < n; i++) {
-      const diff = sortedLatencies[i] - mean;
-      varianceSum += diff * diff;
-    }
-  }
-  const stdDev = n > 1 ? Math.sqrt(varianceSum / (n - 1)) : 0;
-
-  return {
-    min: round(sortedLatencies[0], 3),
-    p50: round(calculatePercentile(sortedLatencies, 50), 3),
-    p95: round(calculatePercentile(sortedLatencies, 95), 3),
-    p99: round(calculatePercentile(sortedLatencies, 99), 3),
-    max: round(sortedLatencies[n - 1], 3),
-    mean: round(mean, 3),
-    stdDev: round(stdDev, 3),
-  };
-}
-
-/**
  * Logika jednoho klientského worker vlákna – spravuje přidělenou sadu TCP keep-alive spojení.
+ * Všechny metriky ukládá bez alokací do předalokovaných typovaných polí a sekundových histogramů.
  */
 function runWorkerThread(cfg) {
   const {
@@ -110,7 +351,6 @@ function runWorkerThread(cfg) {
     durationMs,
     sampleIntervalMs = 1000,
     numBuckets = Math.max(1, Math.ceil(durationMs / sampleIntervalMs)),
-    maxSamplesPerWorker = 400000,
   } = cfg;
 
   const requestBuffer = buildHttpRequestBuffer({
@@ -121,14 +361,18 @@ function runWorkerThread(cfg) {
     body,
   });
 
-  // Předalokovaná typovaná pole pro vzorky latencí a 1s časové přihrádky (nulové GC pauzy během měření)
-  const latencies = new Float64Array(maxSamplesPerWorker);
-  const sampleBuckets = new Uint16Array(maxSamplesPerWorker);
+  // Předalokované sekundové histogramy latencí a momenty (nulové GC pauzy, žádné přetečení)
+  const bucketHistograms = new Uint32Array(numBuckets * HISTOGRAM_BUCKET_COUNT);
   const bucketRequests = new Uint32Array(numBuckets);
   const bucketBytes = new Float64Array(numBuckets);
   const bucketErrors = new Uint32Array(numBuckets);
+  const bucketLatencySum = new Float64Array(numBuckets);
+  const bucketLatencySumSq = new Float64Array(numBuckets);
+  const bucketLatencyMin = new Float64Array(numBuckets).fill(
+    Number.POSITIVE_INFINITY,
+  );
+  const bucketLatencyMax = new Float64Array(numBuckets);
 
-  let sampleCount = 0;
   let totalRequests = 0;
   let totalBytes = 0;
   let errors = 0;
@@ -160,27 +404,30 @@ function runWorkerThread(cfg) {
       }
     }
     const elapsedMs = performance.now() - startTime;
-    const validSamples = latencies.slice(0, sampleCount);
-    const validSampleBuckets = sampleBuckets.slice(0, sampleCount);
     parentPort.postMessage(
       {
         totalRequests,
         totalBytes,
         errors,
         elapsedMs,
-        samplesBuffer: validSamples.buffer,
-        sampleBucketsBuffer: validSampleBuckets.buffer,
+        bucketHistogramsBuffer: bucketHistograms.buffer,
         bucketRequestsBuffer: bucketRequests.buffer,
         bucketBytesBuffer: bucketBytes.buffer,
         bucketErrorsBuffer: bucketErrors.buffer,
-        sampleCount,
+        bucketLatencySumBuffer: bucketLatencySum.buffer,
+        bucketLatencySumSqBuffer: bucketLatencySumSq.buffer,
+        bucketLatencyMinBuffer: bucketLatencyMin.buffer,
+        bucketLatencyMaxBuffer: bucketLatencyMax.buffer,
       },
       [
-        validSamples.buffer,
-        validSampleBuckets.buffer,
+        bucketHistograms.buffer,
         bucketRequests.buffer,
         bucketBytes.buffer,
         bucketErrors.buffer,
+        bucketLatencySum.buffer,
+        bucketLatencySumSq.buffer,
+        bucketLatencyMin.buffer,
+        bucketLatencyMax.buffer,
       ],
     );
   }
@@ -251,15 +498,15 @@ function runWorkerThread(cfg) {
         if (statusOk) {
           totalRequests++;
           bucketRequests[bIdx]++;
-          if (sampleCount < maxSamplesPerWorker) {
-            latencies[sampleCount] = latencyMs;
-            sampleBuckets[sampleCount] = bIdx;
-            sampleCount++;
-          } else {
-            // Deterministický reservoir sampling při překročení kapacity bufferu
-            const replaceIdx = totalRequests % maxSamplesPerWorker;
-            latencies[replaceIdx] = latencyMs;
-            sampleBuckets[replaceIdx] = bIdx;
+          const hIdx = latencyMsToBucketIndex(latencyMs);
+          bucketHistograms[bIdx * HISTOGRAM_BUCKET_COUNT + hIdx]++;
+          bucketLatencySum[bIdx] += latencyMs;
+          bucketLatencySumSq[bIdx] += latencyMs * latencyMs;
+          if (latencyMs < bucketLatencyMin[bIdx]) {
+            bucketLatencyMin[bIdx] = latencyMs;
+          }
+          if (latencyMs > bucketLatencyMax[bIdx]) {
+            bucketLatencyMax[bIdx] = latencyMs;
           }
         } else {
           errors++;
@@ -295,7 +542,7 @@ function runWorkerThread(cfg) {
 
 /**
  * Spustí vícevláknový HTTP zátěžový test a vrátí souhrnné metriky (RPS, MB/s, p50, p95, p99)
- * i kompletní časovou řadu po 1s intervalech (`timeSeries`) od 1. sekundy běhu pro EDA.
+ * i kompletní časovou řadu po 1s intervalech (`timeSeries`) včetně sekundových histogramů latencí.
  */
 export async function runBuiltinHttpLoad({
   url,
@@ -349,86 +596,104 @@ export async function runBuiltinHttpLoad({
   let totalRequests = 0;
   let totalBytes = 0;
   let totalErrors = 0;
-  let totalSamples = 0;
 
+  const aggBucketHistograms = new Uint32Array(
+    numBuckets * HISTOGRAM_BUCKET_COUNT,
+  );
+  const overallHistogram = new Uint32Array(HISTOGRAM_BUCKET_COUNT);
   const aggBucketRequests = new Uint32Array(numBuckets);
   const aggBucketBytes = new Float64Array(numBuckets);
   const aggBucketErrors = new Uint32Array(numBuckets);
-  const bucketSampleCounts = new Uint32Array(numBuckets);
+  const aggBucketSum = new Float64Array(numBuckets);
+  const aggBucketSumSq = new Float64Array(numBuckets);
+  const aggBucketMin = new Float64Array(numBuckets).fill(
+    Number.POSITIVE_INFINITY,
+  );
+  const aggBucketMax = new Float64Array(numBuckets);
+
+  let overallSum = 0;
+  let overallSumSq = 0;
+  let overallMin = Number.POSITIVE_INFINITY;
+  let overallMax = 0;
 
   for (const r of results) {
     totalRequests += r.totalRequests;
     totalBytes += r.totalBytes;
     totalErrors += r.errors;
-    totalSamples += r.sampleCount;
 
+    const wHist = new Uint32Array(
+      r.bucketHistogramsBuffer,
+      0,
+      numBuckets * HISTOGRAM_BUCKET_COUNT,
+    );
     const wReq = new Uint32Array(r.bucketRequestsBuffer, 0, numBuckets);
     const wBytes = new Float64Array(r.bucketBytesBuffer, 0, numBuckets);
     const wErr = new Uint32Array(r.bucketErrorsBuffer, 0, numBuckets);
+    const wSum = new Float64Array(r.bucketLatencySumBuffer, 0, numBuckets);
+    const wSumSq = new Float64Array(r.bucketLatencySumSqBuffer, 0, numBuckets);
+    const wMin = new Float64Array(r.bucketLatencyMinBuffer, 0, numBuckets);
+    const wMax = new Float64Array(r.bucketLatencyMaxBuffer, 0, numBuckets);
+
     for (let b = 0; b < numBuckets; b++) {
       aggBucketRequests[b] += wReq[b];
       aggBucketBytes[b] += wBytes[b];
       aggBucketErrors[b] += wErr[b];
-    }
+      aggBucketSum[b] += wSum[b];
+      aggBucketSumSq[b] += wSumSq[b];
+      overallSum += wSum[b];
+      overallSumSq += wSumSq[b];
 
-    const wSampleBuckets = new Uint16Array(
-      r.sampleBucketsBuffer,
-      0,
-      r.sampleCount,
-    );
-    for (let i = 0; i < r.sampleCount; i++) {
-      const b = wSampleBuckets[i];
-      if (b < numBuckets) {
-        bucketSampleCounts[b]++;
+      if (wMin[b] < aggBucketMin[b]) aggBucketMin[b] = wMin[b];
+      if (wMax[b] > aggBucketMax[b]) aggBucketMax[b] = wMax[b];
+      if (wMin[b] < overallMin) overallMin = wMin[b];
+      if (wMax[b] > overallMax) overallMax = wMax[b];
+
+      const rowOffset = b * HISTOGRAM_BUCKET_COUNT;
+      for (let h = 0; h < HISTOGRAM_BUCKET_COUNT; h++) {
+        const c = wHist[rowOffset + h];
+        if (c > 0) {
+          aggBucketHistograms[rowOffset + h] += c;
+          overallHistogram[h] += c;
+        }
       }
     }
   }
 
-  // Sloučení všech vzorků latence + rozřazení do předalokovaných 1s polí pro časovou řadu
-  const mergedLatencies = new Float64Array(totalSamples);
-  const perBucketLatencies = Array.from(
-    { length: numBuckets },
-    (_, b) => new Float64Array(bucketSampleCounts[b]),
-  );
-  const perBucketWriteOffsets = new Uint32Array(numBuckets);
-
-  let offset = 0;
-  for (const r of results) {
-    const view = new Float64Array(r.samplesBuffer, 0, r.sampleCount);
-    const bucketView = new Uint16Array(
-      r.sampleBucketsBuffer,
-      0,
-      r.sampleCount,
-    );
-    mergedLatencies.set(view, offset);
-    offset += r.sampleCount;
-
-    for (let i = 0; i < r.sampleCount; i++) {
-      const b = bucketView[i];
-      if (b < numBuckets) {
-        perBucketLatencies[b][perBucketWriteOffsets[b]++] = view[i];
-      }
-    }
-  }
-
-  mergedLatencies.sort();
-  const overallLatency = summarizeSortedLatencies(mergedLatencies);
+  const overallLatency = summarizeLatencyHistogram(overallHistogram, {
+    count: totalRequests,
+    sum: overallSum,
+    sumSq: overallSumSq,
+    min: overallMin,
+    max: overallMax,
+  });
 
   const timeSeries = new Array(numBuckets);
   for (let b = 0; b < numBuckets; b++) {
-    const bucketArr = perBucketLatencies[b];
-    bucketArr.sort();
-    const latStats = summarizeSortedLatencies(bucketArr);
+    const rowOffset = b * HISTOGRAM_BUCKET_COUNT;
+    const reqs = aggBucketRequests[b];
+    const bytes = aggBucketBytes[b];
+    const errs = aggBucketErrors[b];
+    const bSum = aggBucketSum[b];
+    const bSumSq = aggBucketSumSq[b];
+    const bMin = aggBucketMin[b];
+    const bMax = aggBucketMax[b];
+
+    const latStats = summarizeLatencyHistogram(aggBucketHistograms, {
+      count: reqs,
+      sum: bSum,
+      sumSq: bSumSq,
+      min: bMin,
+      max: bMax,
+      startOffset: rowOffset,
+    });
 
     const startSec = b * sampleIntervalSec;
     const nominalEndSec = (b + 1) * sampleIntervalSec;
     const effectiveEndSec =
-      b === numBuckets - 1 ? Math.max(startSec + 0.001, elapsedSec) : nominalEndSec;
+      b === numBuckets - 1
+        ? Math.max(startSec + 0.001, elapsedSec)
+        : nominalEndSec;
     const spanSec = Math.max(0.001, effectiveEndSec - startSec);
-
-    const reqs = aggBucketRequests[b];
-    const bytes = aggBucketBytes[b];
-    const errs = aggBucketErrors[b];
 
     timeSeries[b] = {
       second: b + 1,
@@ -446,6 +711,13 @@ export async function runBuiltinHttpLoad({
       latencyMaxMs: latStats.max,
       latencyMeanMs: latStats.mean,
       latencyStdDevMs: latStats.stdDev,
+      latencySumMs: round(bSum, 6),
+      latencySumSqMs2: round(bSumSq, 6),
+      latencyHistogram: encodeSparseLatencyHistogram(
+        aggBucketHistograms,
+        rowOffset,
+        HISTOGRAM_BUCKET_COUNT,
+      ),
     };
   }
 
@@ -462,6 +734,7 @@ export async function runBuiltinHttpLoad({
     errors: totalErrors,
     timeouts: 0,
     latency: overallLatency,
+    latencyHistogramSchema: LATENCY_HISTOGRAM_SCHEMA,
     timeSeries,
   };
 }

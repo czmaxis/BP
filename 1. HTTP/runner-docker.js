@@ -163,35 +163,48 @@ async function main() {
     const target = targets[idx];
     const containerName = `benchmark-http-${target.key}`;
 
-    // Odstranění případného visícího kontejneru z předchozího běhu
-    try {
-      await runExternalCommand(dockerBin, ["rm", "-f", containerName], {
-        silent: true,
-        cwd: __dirname,
-      });
-    } catch {
-      // Kontejner neexistoval
-    }
+    const removeContainerSafe = async (name) => {
+      try {
+        await runExternalCommand(dockerBin, ["rm", "-f", name], {
+          silent: true,
+          cwd: __dirname,
+        });
+      } catch {
+        // Kontejner neexistoval nebo je již odstraněn
+      }
+    };
 
     const dockerRuntimeTarget = {
       key: target.key,
       label: target.label,
       command: dockerBin,
-      args: [
-        "run",
-        "--rm",
-        "--name",
-        containerName,
-        `--cpus=${cpus}`,
-        `--memory=${memory}`,
-        `--memory-swap=${memorySwap}`,
-        "--ulimit",
-        "nofile=65536:65536",
-        "-p",
-        `127.0.0.1:${hostPort}:3000`,
-        target.image,
-        ...target.serverCmd,
-      ],
+      args: [],
+      async beforeStartRun() {
+        await removeContainerSafe(containerName);
+      },
+      buildLaunchSpec() {
+        return {
+          command: dockerBin,
+          args: [
+            "run",
+            "--rm",
+            "--name",
+            containerName,
+            `--cpus=${cpus}`,
+            `--memory=${memory}`,
+            `--memory-swap=${memorySwap}`,
+            "--ulimit",
+            "nofile=65536:65536",
+            "-p",
+            `127.0.0.1:${hostPort}:3000`,
+            target.image,
+            ...target.serverCmd,
+          ],
+        };
+      },
+      async afterStopRun() {
+        await removeContainerSafe(containerName);
+      },
     };
 
     try {
@@ -207,14 +220,7 @@ async function main() {
         resultsDir,
       });
     } finally {
-      try {
-        await runExternalCommand(dockerBin, ["rm", "-f", containerName], {
-          silent: true,
-          cwd: __dirname,
-        });
-      } catch {
-        // Již ukončen
-      }
+      await removeContainerSafe(containerName);
     }
 
     if (idx < targets.length - 1) {

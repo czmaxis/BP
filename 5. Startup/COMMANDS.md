@@ -8,7 +8,7 @@ Tento přehled obsahuje všechny dostupné příkazy pro spuštění benchmarkov
 
 | Příkaz                    | Popis                                                                                                                          |
 | :------------------------ | :----------------------------------------------------------------------------------------------------------------------------- |
-| `npm start`               | **Plný běh všech 3 prostředí:** Postupně změří Node.js, Deno a Bun (3× warmup + 100 startů pro obě varianty) a porovná výsledky.|
+| `npm start`               | **Plný běh všech 3 prostředí:** Postupně změří Node.js, Deno a Bun (3× warmup + 100 startů pro všechny 3 varianty: `minimal`, `realistic`, `realistic-ts`) a porovná výsledky. |
 | `npm run bench:all:quick` | **Rychlý běh všech 3 prostředí:** Spustí Node.js, Deno a Bun v rychlém režimu (2× warmup + 15 startů) a porovná je.            |
 | `npm run compare`         | Samostatné vyhodnocení – načte existující data z `results/` a vykreslí srovnávací tabulku.                                     |
 

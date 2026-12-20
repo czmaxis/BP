@@ -1,5 +1,5 @@
 /**
- * Sdílený TypeScript modul č. 1 pro Variantu B (Reálný modulární start – 05-startup).
+ * Sdílený TypeScript modul č. 1 pro Variantu C (Reálný modulární start s nativním TypeScriptem .ts – 05-startup).
  * Obsahuje typové definice (interfaces), regulární výrazy a normalizační funkce.
  * Kompatibilní s nativním TypeScriptem v Node.js 22+ (--experimental-strip-types), Deno i Bun.
  */

@@ -45,7 +45,7 @@ async function streamWriteFile(filePath, chunkBuffer, totalSizeBytes) {
  * @param {string} filePath Cesta ke čtenému souboru
  * @param {number} chunkSizeBytes Velikost čtecího bufferu v bajtech
  * @param {Buffer} [preallocatedBuf] Předalokovaný čtecí buffer mimo měřený čas
- * @returns {Promise<number>} Počet přečtených bajtů
+ * @returns {Promise<{ bytesRead: number, checksum: number }>} Počet přečtených bajtů a deterministický kontrolní součet
  */
 async function streamReadFile(filePath, chunkSizeBytes, preallocatedBuf) {
   const buf =

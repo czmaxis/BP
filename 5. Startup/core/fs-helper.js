@@ -24,7 +24,7 @@ export async function fileExists(filePath) {
 
 /**
  * Načte konfiguraci z config.json a aplikuje případné CLI přepínače
- * (--quick, --warmup=N, --iterations=N, --scenario=minimal|realistic).
+ * (--quick, --warmup=N, --iterations=N, --scenario=minimal|realistic|realistic-ts).
  *
  * @param {string} [projectRoot=process.cwd()] Kořenový adresář projektu
  */
